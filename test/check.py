@@ -78,6 +78,7 @@ service = {"WeChat Pay"}
 want = {"группа": sum(t["group"] for t in truth), "канал": sum(bool(t.get("channel")) and t["name"] not in service for t in truth), "служебный": sum(t["name"] in service for t in truth)}
 want["личный"] = len(truth) - sum(want.values())
 print("ПЕРЕПИСЬ:", {k: f"{kinds.get(k, 0)} из {n}" for k, n in want.items()}, "папок", kinds.get("папка", 0))
+want["папка"] = int(any(t["name"] == "Old Group One" for t in truth))
 if any(kinds.get(k, 0) != n for k, n in want.items()):
     bad.append(f"перепись не совпала: {kinds} вместо {want}")
 

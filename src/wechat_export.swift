@@ -465,6 +465,7 @@ func bytes(_ h: String) -> [Int] { let c = Array(h); return stride(from: 0, to: 
 /// Число для имени папки.
 func short(_ s: String) -> String { var h: UInt64 = 1469598103934665603; for b in s.utf8 { h = (h ^ UInt64(b)) &* 1099511628211 }; return String(String(h, radix: 16).suffix(6)) }
 
+var avatarColumn: CGFloat?
 func listRows(_ i: Img, _ g: Geometry, _ s: CGFloat) -> [Row] {
     let x0 = Int(g.listL + 4 * s), x1 = Int(g.listL + 64 * s)
     var mask = [Bool](repeating: false, count: i.h)
@@ -482,9 +483,14 @@ func listRows(_ i: Img, _ g: Geometry, _ s: CGFloat) -> [Row] {
     if pitch > size { for t in tops { for k in [t - pitch, t + pitch] where k > Int(44 * s) && k + size < i.h && !all.contains(where: { abs($0 - k) < size / 2 }) { all.append(k) } } }
     // столбцы аватарки
     var cols = [Int](repeating: 0, count: x1 - x0)
-    for t in tops { let y = t + size / 2, bg = i.at(x0, y); for x in x0..<x1 where i.at(x, y).far(bg) { cols[x - x0] += 1 } }
+    for t in tops {
+        let bg = i.at(x0, t + size / 2)
+        for x in x0..<x1 where stride(from: t, to: t + size, by: 2).filter({ i.at(x, $0).far(bg) }).count * 5 > size { cols[x - x0] += 1 }
+    }
     let ax = runs(cols.map { $0 * 2 > tops.count }, gap: Int(6 * s)).max { $0.count < $1.count } ?? 0..<size
-    let left = x0 + ax.lowerBound
+    // в папке бывает одна-две строки, по ним столбец ненадёжен: берём найденный на длинном списке
+    if tops.count >= 4 { avatarColumn = CGFloat(ax.lowerBound) / s }
+    let left = x0 + (tops.count >= 4 ? ax.lowerBound : avatarColumn.map { Int($0 * s) } ?? ax.lowerBound)
     guard let strip = i.crop(CGRect(x: CGFloat(left + size), y: 0, width: g.listR - CGFloat(left + size), height: CGFloat(i.h))) else { return [] }
     let lines = ocr(strip)
     return all.sorted().compactMap { t in
@@ -1141,7 +1147,7 @@ func open(_ row: Row, _ before: [Row]) throws -> Opened {
         let i = try drv.settled(), rows = listRows(i, geo, drv.scale)
         // список сменился целиком: это папка со свёрнутыми чатами или каналами
         let kept = before.filter { b in rows.contains { faceDistance($0.key, b.key) <= 5 } }.count
-        if before.count > 1 && kept * 3 < before.count { return .folder }
+        if inFolder == nil && before.count > 1 && kept * 3 < before.count { return .folder }
         guard let n = rows.min(by: { abs($0.center.y - row.center.y) < abs($1.center.y - row.center.y) }),
               abs(n.center.y - row.center.y) < 20 * drv.scale, faceDistance(n.key, row.key) <= 5 else { return .moved }
         let h = headerName(i), a = squash(h.name), b = squash(row.name)
@@ -1190,14 +1196,15 @@ func classify() {
     }
     normal = normal.reduce(into: [String]()) { all, f in if all.count < 8 && !all.contains(where: { sameFoot($0, f) }) { all.append(f) } }
     for (k, v) in chats {
+        let mine = foot(k), usual = normal.contains { sameFoot($0, mine) }
         let folder = squash(v["folder"] as? String ?? ""), channels = ["订阅", "公众", "服务号", "subscription", "official", "подписк"].contains { folder.contains($0) }
         let kind: String
         if serviceNames.contains(plain(k)) { kind = "служебный" }
         else if v["members"] as? Int ?? 0 > 0 { kind = "группа" }
-        else if channels || !normal.contains(where: { sameFoot($0, foot(k)) }) { kind = "канал" }
+        else if channels || !usual { kind = "канал" }
         else { kind = "личный" }
         base[k]?["kind"] = kind
-        base[k]?["input"] = normal.contains { sameFoot($0, foot(k)) }
+        base[k]?["input"] = usual
     }
 }
 func exportable() -> [String] {
@@ -1231,10 +1238,10 @@ func add(_ key: String, _ name: String, _ v: [String: Any]) {
 
 /// Находит открытый чат в базе по имени, аватарке и содержимому либо даёт ему новый ключ.
 func identify(_ name: String, _ pic: String, _ screen: String, group: Int) -> (key: String, new: Bool) {
-    let sq = squash(name), me = sq + "#" + pic
+    let sq = squash(name), me = sq + "#" + pic, shades = bytes(screen), blank = (shades.max() ?? 0) - (shades.min() ?? 0) < 6
     let near = base.filter { $0.value["foot"] is String && faceDistance($0.key, me) <= 5 && distance(plain($0.key), sq) <= 2 }
         .map { (key: $0.key, gap: screenGap($0.value["screen"] as? String ?? "", screen), exact: plain($0.key) == sq) }.sorted { $0.gap < $1.gap }
-    if let c = near.first(where: { $0.gap <= ($0.exact ? 60 : 20) }) { return (c.key, false) }
+    if let c = near.first(where: { $0.exact ? $0.gap <= 60 : !blank && $0.gap <= 20 }) { return (c.key, false) }
     let same = near.filter { $0.exact }
     guard let first = same.first else { return (me, true) }
     if group > same.count { return (sq + "~\(same.count + 1)#" + pic, true) }
