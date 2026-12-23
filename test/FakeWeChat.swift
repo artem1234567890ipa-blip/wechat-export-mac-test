@@ -31,7 +31,7 @@ final class Msg {
 
 final class Chat {
     let name: String, group: Bool
-    var channel = false, more = false, unread = 0, inner: [Chat] = []
+    var channel = false, more = false, dead = false, unread = 0, inner: [Chat] = []
     var msgs: [Msg], loaded: Int, loading = false
     var offset: CGFloat = 0, total: CGFloat = 0
     init(_ n: String, group: Bool, _ m: [Msg]) { name = n; self.group = group; msgs = m; loaded = min(25, m.count) }
@@ -95,7 +95,7 @@ func makeChats() -> [Chat] {
     }
     let small = env["FAKE_SMALL"] == "1"
     var res: [Chat] = []
-    let defs: [(String, Int, Bool)] = env["FAKE_TINY"] == "1" ? [("Cargo Group", 16, true), ("王小明", 3, false)] : env["FAKE_LONG"] == "1" ? [("June Group", 260, true), ("Port Office", 8, false)] : small
+    let defs: [(String, Int, Bool)] = env["FAKE_FOLDER"] == "1" ? [("Ivan Petrov", 12, false), ("Cargo Group", 10, true), ("王小明", 3, false), ("Olga", 6, false)] : env["FAKE_TINY"] == "1" ? [("Cargo Group", 16, true), ("王小明", 3, false)] : env["FAKE_LONG"] == "1" ? [("June Group", 260, true), ("Port Office", 8, false)] : small
         ? [("Ivan Petrov", 46, false), ("Cargo Group", 45, true), ("王小明", 3, false), ("Склад Москва", 30, false), ("Same Name", 5, false), ("Same Name", 7, false)]
         : [("Ivan Petrov", 170, false), ("Cargo Group", 90, true), ("王小明", 3, false), ("Склад Москва", 40, false),
            ("Factory A", 26, false), ("Factory B", 2, false), ("Logistics Team", 40, true), ("Olga", 12, false), ("张经理", 14, false),
@@ -103,7 +103,7 @@ func makeChats() -> [Chat] {
            ("Last Chat", 9, false)]
     for (i, d) in defs.enumerated() { res.append(Chat(d.0, group: d.2, build(i + 1, d.1, d.2, d.0))) }
     if res.count > 10 { res[4].msgs.append(Msg(.gif, me: false, who: "Factory A", seed: 777)) }
-    if env["FAKE_ALL"] == "1" {
+    if env["FAKE_ALL"] == "1" || env["FAKE_FOLDER"] == "1" {
         // каналы без поля ввода, служебный чат и папка со свёрнутыми группами
         func news(_ name: String, _ chat: Int, _ n: Int) -> Chat {
             var m: [Msg] = []
@@ -111,11 +111,14 @@ func makeChats() -> [Chat] {
             let c = Chat(name, group: false, m); c.channel = true; return c
         }
         res.insert(news("Trade News", 31, 14), at: 3)
-        res.insert(news("WeChat Pay", 32, 2), at: 6)
+        res.insert(news("WeChat Pay", 32, 2), at: min(6, res.count))
         let box = Chat("Minimized Groups", group: false, [])
         box.inner = [Chat("Old Group One", group: true, build(41, 28, true, "")), Chat("Old Group Two", group: true, build(42, 9, true, ""))]
-        res.insert(box, at: 5)
+        res.insert(box, at: min(5, res.count))
         res.first { $0.name == "Logistics Team" }?.more = true
+        // имя из одних смайликов и надпись «Показать ещё», которая ничего не делает
+        res.insert(Chat("🌸🌸", group: false, build(51, 6, false, "🌸🌸")), at: 2)
+        res.first { $0.name == "Olga" }?.dead = true
         for (i, c) in res.enumerated() where i % 4 == 1 { c.unread = i }
     }
     return res
@@ -160,6 +163,7 @@ final class PopupView: NSView {
     }
 }
 
+var resized = false
 final class Main: NSView {
     var chats = makeChats(), cur: Chat
     var listOffset: CGFloat = 0, tick = 0, viewer: Viewer?
@@ -170,7 +174,7 @@ final class Main: NSView {
     override var isFlipped: Bool { true }
     override func acceptsFirstMouse(for e: NSEvent?) -> Bool { true }
     override init(frame: NSRect) {
-        cur = chats[0]
+        cur = chats.first { $0.name == env["FAKE_OPEN"] } ?? chats[0]
         super.init(frame: frame)
         layoutChat(cur); cur.offset = 0
         Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { _ in self.tick += 1; self.needsDisplay = true }
@@ -199,7 +203,7 @@ final class Main: NSView {
     }
 
     func layoutChat(_ c: Chat) {
-        var y: CGFloat = c.more && c.loaded < c.msgs.count ? 48 : 14
+        var y: CGFloat = (c.more && c.loaded < c.msgs.count) || c.dead ? 48 : 14
         for m in c.msgs.suffix(c.loaded) {
             m.y = y
             if m.kind == .time || m.kind == .system { m.h = 34 } else { m.h = bubble(m).height + (c.group && !m.me ? 18 : 0) + 16 }
@@ -248,12 +252,16 @@ final class Main: NSView {
             if i < shown.count {
                 let c = shown[i]
                 c.unread = 0
-                if !c.inner.isEmpty { folder = c; listOffset = 0 } else { cur = c; layoutChat(cur); cur.offset = 0 }
+                if !c.inner.isEmpty {
+                    folder = c; listOffset = 0
+                    print("folder"); fflush(stdout)
+                    if env["FAKE_RESIZE"] == "folder" && !resized { resized = true; DispatchQueue.main.asyncAfter(deadline: .now() + 6) { win.setContentSize(NSSize(width: 1040, height: 700)); print("resized") } }
+                } else { cur = c; layoutChat(cur); cur.offset = 0 }
             }
         } else if folder != nil && p.x > nav && p.x < nav + 48 && p.y < listTop {
             folder = nil; listOffset = 0
         } else if let r = moreRect, r.contains(p) {
-            load()
+            if !cur.dead { load() }
         } else if pane.contains(p) {
             for m in cur.msgs.suffix(cur.loaded) where m.kind != .time && m.kind != .system && bubbleRect(m).contains(p) {
                 switch m.kind {
@@ -267,7 +275,7 @@ final class Main: NSView {
     }
 
     var moreRect: NSRect? {
-        guard cur.more, cur.loaded < cur.msgs.count, let m = cur.msgs.suffix(cur.loaded).first else { return nil }
+        guard (cur.more && cur.loaded < cur.msgs.count) || cur.dead, let m = cur.msgs.suffix(cur.loaded).first else { return nil }
         return NSRect(x: pane.midX - 70, y: bubbleRect(m).minY - (cur.group && !m.me ? 18 : 0) - 32, width: 140, height: 22)
     }
     // меню сообщения: системное или своё окошко (FAKE_MENU=custom), как бывает у разных версий
@@ -419,7 +427,7 @@ win.contentView = mainView
 win.makeKeyAndOrderFront(nil)
 if let t = env["FAKE_TRUTH"] {
     let j = (mainView.chats.filter { $0.inner.isEmpty } + mainView.chats.flatMap { $0.inner }).map { c -> [String: Any] in
-        ["name": c.name, "group": c.group, "channel": c.channel, "messages": c.msgs.map { ["kind": $0.kind.rawValue, "me": $0.me, "who": $0.who, "text": $0.text] }]
+        ["name": c.name, "group": c.group, "channel": c.channel, "dead": c.dead, "messages": c.msgs.map { ["kind": $0.kind.rawValue, "me": $0.me, "who": $0.who, "text": $0.text] }]
     }
     try! JSONSerialization.data(withJSONObject: j, options: [.prettyPrinted]).write(to: URL(fileURLWithPath: t))
 }

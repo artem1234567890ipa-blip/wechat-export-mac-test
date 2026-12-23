@@ -3,7 +3,7 @@ import json, os, re, sys
 
 truth = json.load(open(sys.argv[1], encoding="utf-8"))
 out, clicks = sys.argv[2], sys.argv[3]
-bad = []
+bad, loose = [], []
 
 
 def sq(s):
@@ -47,7 +47,7 @@ for t in truth:
     if len(real) == len(mine):
         for a, b in zip(real, mine):
             side += a["me"] != b["me"]
-            author += (not a["me"]) and sq(a["who"]) != sq(b["author"])
+            author += (not a["me"]) and sq(a["who"]) != sq(b["author"].replace("Без имени", ""))
             body += a["kind"] == "text" and sq(a["text"]) != sq(b["text"])
     if len(real) == len(mine) and body:
         for a, b in zip(real, mine):
@@ -66,6 +66,8 @@ for t in truth:
         if lost or dup or order != sorted(order) or g["gaps"]:
             bad.append(line)
         continue
+    if any(a["kind"] == "text" and not b.get("exact") for a, b in zip(real, mine)):
+        loose.append(t["name"])
     if len(real) != len(mine) or lost or dup or order != sorted(order) or side or author or wrong or g["gaps"] or len(files) != len(media) or len(full) != len(files) or miss:
         bad.append(line)
         print("   потеряны:", lost[:10], "дубли:", dup[:5])
@@ -84,7 +86,12 @@ if any(kinds.get(k, 0) != n for k, n in want.items()):
 
 if os.path.exists(clicks):
     bad.append("ОПАСНЫЕ НАЖАТИЯ: " + open(clicks).read().replace("\n", ", "))
-if "--exact" in sys.argv and any(not m.get("exact") for t in truth for g in [max(got, key=lambda g: g[1]["name"] == t["name"])] for m, k in zip([m for m in g[1]["messages"] if m["type"] != "system"], [k for k in ([] if t.get("channel") else t["messages"]) if k["kind"] not in ("time", "system")]) if k["kind"] == "text"):
-    bad.append("не все текстовые сообщения скопированы точно")
+if loose and "--exact" in sys.argv:
+    bad.append("не все текстовые сообщения скопированы точно: " + ", ".join(loose))
+rep = open(out + "/report.txt", encoding="utf-8").read()
+if "сняты все чаты.\n" not in rep:
+    bad.append("в отчёте нет «сняты все чаты»")
+if any(t["name"] == "Olga" and t.get("dead") for t in truth) and "Показать ещё" not in rep:
+    bad.append("в отчёте нет предупреждения про «Показать ещё»")
 print("\nИТОГ:", "ВСЁ СОШЛОСЬ" if not bad else "ЕСТЬ ОШИБКИ\n" + "\n".join(bad))
 sys.exit(bool(bad))

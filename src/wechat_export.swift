@@ -496,12 +496,71 @@ func listRows(_ i: Img, _ g: Geometry, _ s: CGFloat) -> [Row] {
     return all.sorted().compactMap { t in
         let mid = CGFloat(t) + CGFloat(size) / 2
         let near = lines.filter { $0.box.midY > CGFloat(t) - 6 * s && $0.box.midY < mid + 2 * s && $0.box.minX < CGFloat(strip.width) * 0.6 }
-        guard let y = near.map({ $0.box.midY }).min() else { return nil }
+        guard let y = near.map({ $0.box.midY }).min() else {
+            // аватарка есть, а имя не прочиталось (одни смайлики): чат всё равно надо открыть
+            guard tops.contains(t), CGFloat(t) > 44 * s else { return nil }
+            let a = CGRect(x: left, y: t, width: size, height: size)
+            return Row(name: "", avatar: a, center: CGPoint(x: (g.listL + g.listR) / 2, y: mid), key: "#" + face(i, a.insetBy(dx: 3 * s, dy: 3 * s)))
+        }
         let name = near.filter { abs($0.box.midY - y) < 7 * s }.sorted { $0.box.minX < $1.box.minX }.map { $0.text }.joined(separator: " ")
         guard !squash(name).isEmpty || !name.isEmpty else { return nil }
         let a = CGRect(x: left, y: t, width: size, height: size)
         return Row(name: name, avatar: a, center: CGPoint(x: (g.listL + g.listR) / 2, y: mid), key: squash(name) + "#" + face(i, a.insetBy(dx: 3 * s, dy: 3 * s)))
     }
+}
+
+// MARK: - Файлы состояния
+
+let progressPath = opt.out + "/progress.json", basePath = opt.out + "/base.json", folderPath = opt.out + "/folder.json"
+func readJSON(_ p: String) -> [String: Any] {
+    guard let d = try? Data(contentsOf: URL(fileURLWithPath: p)) else { return [:] }
+    guard let j = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] else { die("файл \(p) повреждён. Переименуй его и запусти снова") }
+    return j
+}
+func writeJSON(_ v: Any, _ p: String) {
+    do { try JSONSerialization.data(withJSONObject: v, options: [.prettyPrinted, .sortedKeys]).write(to: URL(fileURLWithPath: p), options: .atomic) }
+    catch { die("не могу записать \(p): \(error.localizedDescription)") }
+}
+/// База переписи: ключ чата -> имя, тип, папка, отпечаток экрана.
+var base: [String: [String: Any]] = (readJSON(basePath)["chats"] as? [String: [String: Any]]) ?? [:]
+var baseComplete = readJSON(basePath)["complete"] as? Bool ?? false
+
+/// Папка со свёрнутыми чатами, в которой мы сейчас. Записывается на диск, чтобы после обрыва не принять её за весь список.
+var inFolder: (name: String, key: String, rows: [String])? = {
+    let j = readJSON(folderPath)
+    guard let n = j["name"] as? String, let k = j["key"] as? String, let r = j["rows"] as? [String] else { return nil }
+    return (n, k, r)
+}()
+func setFolder(_ name: String, _ key: String, _ rows: [Row]) {
+    inFolder = (name, key, rows.map { $0.key })
+    writeJSON(["name": name, "key": key, "rows": rows.map { $0.key }], folderPath)
+}
+func clearFolder() { inFolder = nil; writeJSON([String: Any](), folderPath) }
+/// Список сменился почти целиком.
+func swapped(_ before: [Row], _ now: [Row]) -> Bool {
+    before.count > 0 && !now.isEmpty && before.filter { b in now.contains { faceDistance($0.key, b.key) <= 5 } }.count * 3 < before.count
+}
+/// Возврат из папки в общий список: стрелка слева над списком.
+func leaveFolder(_ g: Geometry) throws {
+    guard let f = inFolder else { return }
+    let main = f.rows + base.filter { ($0.value["folder"] as? String ?? "").isEmpty }.map { $0.key }
+    func outside(_ rows: [Row]) -> Bool {
+        if rows.contains(where: { sameKey($0.key, f.key) }) { return true }
+        let seen = rows.filter { r in
+            let a = plain(r.key)
+            return main.contains { k in let b = plain(k); return faceDistance(k, r.key) <= 5 && (a.hasPrefix(b) || b.hasPrefix(a)) }
+        }
+        return !rows.isEmpty && seen.count * 2 >= rows.count
+    }
+    var rows = listRows(try drv.settled(), g, drv.scale)
+    if outside(rows) { clearFolder(); return }
+    for dx in [20, 14, 28, 40] as [CGFloat] {
+        drv.click(CGPoint(x: g.listL + dx * drv.scale, y: max(g.pane.minY, 50 * drv.scale) * 0.5)); pause(0.6)
+        let now = listRows(try drv.settled(), g, drv.scale)
+        if outside(now) || swapped(rows, now) { clearFolder(); return }
+        rows = now
+    }
+    throw Trouble.disturbed("не получается выйти из папки «\(f.name)», вернись к общему списку чатов вручную")
 }
 
 // MARK: - Запуск: права, окно, режим
@@ -554,14 +613,24 @@ func calibrate() throws -> Geometry? {
 func header(_ i: Img, _ g: Geometry) -> CGRect { CGRect(x: g.listR + 2, y: 0, width: (CGFloat(i.w) - g.listR) * 0.75, height: g.pane.minY - 2) }
 
 func prepare() throws -> Geometry? {
-    if let g = try calibrate() { return g }
-    // открытый чат слишком короткий: пробуем открыть другие
+    // у канала нет поля ввода и переписка доходит до низа окна: по нему размечать нельзя, ищем обычный чат
+    func usual(_ g: Geometry) -> Bool { g.pane.maxY < (drv.win.frame.height - 50) * drv.scale }
+    var best = try calibrate()
+    if let g = best, usual(g) { return g }
     let a = try drv.shot(), s = drv.scale
-    guard let r = verticalEdge(a, Int(170 * s), Int(min(460 * s, CGFloat(a.w) * 0.6))) else { return nil }
+    guard let r = verticalEdge(a, Int(170 * s), Int(min(460 * s, CGFloat(a.w) * 0.6))) else { return best }
     let l = verticalEdge(a, Int(40 * s), Int(110 * s)) ?? Int(60 * s)
-    let g = Geometry(listL: CGFloat(l), listR: CGFloat(r), pane: .zero)
-    for row in listRows(a, g, s).prefix(10) { drv.click(row.center); pause(0.8); if let g = try calibrate() { return g } }
-    return nil
+    let g = Geometry(listL: CGFloat(l), listR: CGFloat(r), pane: .zero), rows = listRows(a, g, s)
+    for row in rows.prefix(10) {
+        drv.click(row.center); pause(0.8)
+        if inFolder == nil && rows.count > 1 && swapped(rows, listRows(try drv.settled(), g, s)) {
+            setFolder(row.name, row.key, rows); try leaveFolder(g); continue
+        }
+        guard let c = try calibrate() else { continue }
+        if usual(c) { return c }
+        if best == nil || c.pane.maxY < best!.pane.maxY { best = c }
+    }
+    return best
 }
 
 var geo: Geometry
@@ -577,6 +646,12 @@ do {
 } catch { die("\(error)") }
 guard let first = try? drv.shot() else { die("окно WeChat пропало") }
 savePNG(first.cg, opt.out + "/window.png")
+var fitted = drv.win.frame.size
+/// После помехи размечаем окно заново, только если его размер изменился.
+func refit() {
+    guard fitted != drv.win.frame.size, let g = try? prepare() else { return }
+    geo = g; fitted = drv.win.frame.size
+}
 log("Окно \(Int(drv.win.frame.width))x\(Int(drv.win.frame.height)), масштаб \(drv.scale), режим: \(drv.background ? "в фоне, мышь свободна" : "на переднем плане, мышь занята")")
 if opt.check {
     log("Чаты на экране: " + listRows(first, geo, drv.scale).map { $0.name }.joined(separator: " | "))
@@ -768,7 +843,7 @@ struct Copied { var y: Int, h: Int, x: CGFloat, clip: Clip }
 struct Seen { var text: String, x: CGFloat, y: Int, w: CGFloat, h: CGFloat, fy: Int, frame: Int, conf: Float, plain: Bool }
 struct Face { var y: Int, me: Bool, file: String }
 struct Media { var y: Int, h: Int, x: CGFloat, file: String?, kind: String }
-struct ChatResult { var messages = 0, exact = 0, texts = 0, noCopy = 0, from = "", to = "", phone = false, links = 0, empty = 0, gaps = 0, photos = 0, photosFull = 0, frames = 0 }
+struct ChatResult { var messages = 0, exact = 0, texts = 0, noCopy = 0, from = "", to = "", phone = false, cut = false, oneScreen = false, links = 0, empty = 0, gaps = 0, photos = 0, photosFull = 0, frames = 0 }
 
 /// Столбец аватарок у левого (или правого) края переписки.
 func faceColumn(_ i: Img, _ p: CGRect, _ bg: RGB, _ s: CGFloat, _ floor: Int, right: Bool) -> Range<Int>? {
@@ -786,14 +861,24 @@ func faceColumn(_ i: Img, _ p: CGRect, _ bg: RGB, _ s: CGFloat, _ floor: Int, ri
 
 let moreWords: Set<String> = ["viewmoremessages", "viewmore", "loadmore", "loadmoremessages", "viewearliermessages", "查看更多消息", "查看更早的消息", "查看更早消息", "点击加载更多", "加载更多", "показатьеще", "показатьещё", "загрузитьещё"]
 /// В начале подгруженного куска иногда стоит надпись «Показать ещё», без нажатия история дальше не идёт.
-func pressMore(_ i: Img, _ p: CGRect, _ res: inout ChatResult) -> Bool {
+func pressMore(_ i: Img, _ p: CGRect, _ res: inout ChatResult, _ channel: Bool) -> Bool {
     guard let c = i.crop(CGRect(x: p.minX, y: p.minY, width: p.width, height: min(p.height, 150 * drv.scale))) else { return false }
     for l in ocr(c) {
         let t = squash(l.text)
         if (t.contains("手机") && t.contains("查看")) || t.contains("onphone") || t.contains("onyourphone") { res.phone = true }
-        if moreWords.contains(t) && abs(l.box.midX - p.width / 2) < 40 * drv.scale { drv.click(CGPoint(x: p.minX + l.box.midX, y: p.minY + l.box.midY)); return true }
+        if moreWords.contains(t) && (!channel || t.contains("messages") || t.contains("消息")) && abs(l.box.midX - p.width / 2) < 40 * drv.scale { drv.click(CGPoint(x: p.minX + l.box.midX, y: p.minY + l.box.midY)); return true }
     }
     return false
+}
+
+/// Прокрутка вообще работает? Проверяем на списке чатов. nil — список короткий, проверить не на чем.
+func listListens() throws -> Bool? {
+    let r = CGRect(x: geo.listL, y: geo.pane.minY, width: geo.listR - geo.listL - 4, height: drv.win.frame.height * drv.scale - geo.pane.minY), at = CGPoint(x: r.midX, y: r.midY)
+    for d in [CGFloat(-150), 150] {
+        let a = try drv.settled(r); drv.scroll(at, d); let b = try drv.settled(r)
+        if !still(a, b, r) { drv.scroll(at, -d); _ = try drv.settled(r); return true }
+    }
+    return inFolder == nil && CGFloat(base.filter { ($0.value["folder"] as? String ?? "").isEmpty }.count) * 60 * drv.scale > r.height * 1.5 ? false : nil
 }
 
 func exportChat(_ row: Row, _ dir: String, channel: Bool = false) throws -> ChatResult {
@@ -923,7 +1008,7 @@ func exportChat(_ row: Row, _ dir: String, channel: Bool = false) throws -> Chat
     }
 
     autoreleasepool { process(img, fresh: H) }
-    var rows = Rows(img, p), stuck = 0
+    var rows = Rows(img, p), stuck = 0, pressed = 0
     // шаг такой, чтобы любое фото хотя бы раз попало на экран целиком
     let step = max(CGFloat(H) * 0.3 / s, min(CGFloat(H) * 0.55 / s, CGFloat(H) / s - 64 - 260))
     while true {
@@ -946,18 +1031,21 @@ func exportChat(_ row: Row, _ dir: String, channel: Bool = false) throws -> Chat
             if m.d < Int(4 * s) {
                 // стоим: либо начало истории, либо идёт подгрузка
                 stuck += 1
-                if stuck == 2 && pressMore(n, p, &res) { stuck = 0; pause(0.5); rows = nr; continue }
+                if stuck == 2 && pressed < 5 && pressMore(n, p, &res, channel) { pressed += 1; stuck = 0; pause(0.5); rows = nr; continue }
                 if stuck > 4 {
                     // начало истории: убеждаемся, что окно ещё слушается, а не просто замерло
                     if top < 0 {
                         drv.scroll(center, -step); let c = try drv.settled(p)
                         if abs(shift(Rows(c, p), rows, expect: Int(step * s))?.d ?? 999) < Int(4 * s) { throw Trouble.disturbed("WeChat перестал слушаться прокрутки") }
-                    }
+                    } else if let ok = try listListens() {
+                        if !ok { throw Trouble.disturbed("WeChat перестал слушаться прокрутки") }
+                    } else { res.oneScreen = true }
+                    res.cut = pressed >= 5
                     break
                 }
                 pause([0.4, 0.8, 1.6, 3.0][stuck - 1]); continue
             }
-            stuck = 0; top -= m.d; autoreleasepool { process(n, fresh: m.d) }
+            stuck = 0; pressed = 0; top -= m.d; autoreleasepool { process(n, fresh: m.d) }
         } else {
             res.gaps += 1; anim += 1
             log("  Пропуск в истории около кадра \(frame): кадры не сошлись")
@@ -1093,16 +1181,10 @@ func exportChat(_ row: Row, _ dir: String, channel: Bool = false) throws -> Chat
 
 // MARK: - Все чаты
 
-let progressPath = opt.out + "/progress.json", basePath = opt.out + "/base.json"
-func readJSON(_ p: String) -> [String: Any] { ((try? JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: p)))) as? [String: Any]) ?? [:] }
-func writeJSON(_ v: Any, _ p: String) { try? JSONSerialization.data(withJSONObject: v, options: [.prettyPrinted, .sortedKeys]).write(to: URL(fileURLWithPath: p)) }
 
 var progress = (readJSON(progressPath) as? [String: [String: Any]]) ?? [:]
 if opt.redo { progress = [:] }
-/// База переписи: ключ чата -> имя, тип, папка, отпечаток экрана.
-var base: [String: [String: Any]] = (readJSON(basePath)["chats"] as? [String: [String: Any]]) ?? [:]
-var baseComplete = readJSON(basePath)["complete"] as? Bool ?? false
-var exporting = false
+var exporting = false, lap = 0, skipped = false, walked = true
 var handled = Set<String>(), problems: [String] = [], count = 0, stopped = false
 
 /// Имя чата из ключа, без номера тёзки.
@@ -1151,7 +1233,7 @@ func open(_ row: Row, _ before: [Row]) throws -> Opened {
         guard let n = rows.min(by: { abs($0.center.y - row.center.y) < abs($1.center.y - row.center.y) }),
               abs(n.center.y - row.center.y) < 20 * drv.scale, faceDistance(n.key, row.key) <= 5 else { return .moved }
         let h = headerName(i), a = squash(h.name), b = squash(row.name)
-        if b.isEmpty || common(a, b) >= min(4, max(1, b.count - 1)) { return .ok(h.name.isEmpty ? row.name : h.name, h.members) }
+        if b.isEmpty || common(a, b) >= min(4, max(1, b.count - 1)) { return .ok(h.name.isEmpty ? (row.name.isEmpty ? "Без имени" : row.name) : h.name, h.members) }
     }
     return .other
 }
@@ -1203,15 +1285,24 @@ func classify() {
         else if v["members"] as? Int ?? 0 > 0 { kind = "группа" }
         else if channels || !usual { kind = "канал" }
         else { kind = "личный" }
-        base[k]?["kind"] = kind
-        base[k]?["input"] = usual
+        base[k]?["kind"] = v["real"] != nil && kind == "канал" ? "личный" : kind
+        base[k]?["input"] = usual || v["real"] != nil
     }
 }
 func exportable() -> [String] {
     base.filter { v in (v.value["kind"] as? String ?? "") != "папка" && v.value["closed"] == nil && (opt.only == nil || squash(v.value["name"] as? String ?? "").contains(squash(opt.only!))) }
         .sorted { ($0.value["order"] as? Int ?? 0) < ($1.value["order"] as? Int ?? 0) }.map { $0.key }
 }
-func pending() -> [String] { exportable().filter { progress[$0] == nil } }
+func pending() -> [String] {
+    let all = exportable(), left = all.filter { progress[$0] == nil }
+    // снятые под новым номером тёзки закрывают столько же старых записей
+    var late: [String: Int] = [:]
+    for k in all where base[k]?["late"] != nil && progress[k] != nil { late[plain(k) + "#" + picture(k), default: 0] += 1 }
+    return left.filter { k in
+        guard let g = late.keys.first(where: { sameKey($0, plain(k) + "#" + picture(k)) }), late[g]! > 0 else { return true }
+        late[g]! -= 1; return false
+    }
+}
 func summary() -> String {
     let n = { (k: String) in base.values.filter { $0["kind"] as? String == k }.count }
     return "В базе чатов: \(base.count - n("папка")). Личных \(n("личный")), групп \(n("группа")), каналов \(n("канал")), служебных \(n("служебный"))" + (n("папка") > 0 ? ". Папок со свёрнутыми чатами \(n("папка"))" : "")
@@ -1244,6 +1335,10 @@ func identify(_ name: String, _ pic: String, _ screen: String, group: Int) -> (k
     if let c = near.first(where: { $0.exact ? $0.gap <= 60 : !blank && $0.gap <= 20 }) { return (c.key, false) }
     let same = near.filter { $0.exact }
     guard let first = same.first else { return (me, true) }
+    if exporting && same.count > 1 {
+        // чат изменился, и непонятно, который это из тёзок: лучше снять лишний раз, чем записать под чужим ключом
+        return (sq + "~\(same.count + 1)#" + pic, true)
+    }
     if group > same.count { return (sq + "~\(same.count + 1)#" + pic, true) }
     return (first.key, false)
 }
@@ -1251,18 +1346,19 @@ func identify(_ name: String, _ pic: String, _ screen: String, group: Int) -> (k
 // MARK: - Обход списка чатов
 
 let listPoint = { CGPoint(x: (geo.listL + geo.listR) / 2, y: (drv.win.frame.height * drv.scale) * 0.6) }
-var moves = 0, fails: [String: Int] = [:], verify = false, looked = Set<String>(), sweepNo = 0, inFolder: (row: Row, rows: [Row])?
+var moves = 0, fails: [String: Int] = [:], verify = false, looked = Set<String>(), sweepNo = 0
 let baseWindows = Set(windows(drv.pid).map { $0.id })
 /// Чаты с одинаковыми именем и аватаркой: открываем каждый и сравниваем содержимое, чтобы не пропустить тёзку.
-var twins: [String: (size: Int, next: Int)] = [:], lastSeen: [String: Int] = [:], screenNo = 0
+var twins: [String: (size: Int, next: Int)] = [:], lastSeen: [String: (screen: Int, y: CGFloat)] = [:], screenNo = 0
 func keyed(_ r: Row, _ k: String) -> Row { Row(name: r.name, avatar: r.avatar, center: r.center, key: k) }
 func nextTwin(_ rows: [Row]) -> (row: Row, group: Int)? {
     if exporting {
         // в базе остался неснятый чат с таким же именем и аватаркой
+        let left = pending()
         for (n, a) in rows.enumerated() {
             let name = squash(a.name)
-            let wanted = base.contains { k, v in
-                progress[k] == nil && v["foot"] is String && faceDistance(k, a.key) <= 5 && !name.isEmpty && (plain(k).hasPrefix(name) || name.hasPrefix(plain(k)))
+            let wanted = left.contains { k in
+                faceDistance(k, a.key) <= 5 && !name.isEmpty && (plain(k).hasPrefix(name) || name.hasPrefix(plain(k)))
             }
             if wanted && looked.insert("\(sweepNo)|\(screenNo)|\(n)|\(name)").inserted { return (a, 1) }
         }
@@ -1276,25 +1372,14 @@ func nextTwin(_ rows: [Row]) -> (row: Row, group: Int)? {
         if group.count > 1 && t.next < group.count { twins[id] = (size: t.size, next: t.next + 1); return (keyed(group[t.next], id), t.size) }
         // на проверочном проходе тот же чат встретился снова далеко внизу: это другой чат, список так не переставляется
         let before = lastSeen[id]
-        if verify { lastSeen[id] = screenNo }
-        if let b = before, verify, screenNo - b > 1, group.count == 1, t.size == 1 { twins[id] = (size: 2, next: 2); return (keyed(a, id), 2) }
+        if verify { lastSeen[id] = (screenNo, group.last!.center.y) }
+        if let b = before, verify, screenNo - b.screen > 1 || (screenNo - b.screen == 1 && a.center.y > b.y + 20 * drv.scale), group.count == 1, t.size == 1 { twins[id] = (size: 2, next: 2); return (keyed(a, id), 2) }
     }
     return nil
 }
 
-/// Возврат из папки в общий список: стрелка слева над списком.
-func leaveFolder() throws {
-    guard let f = inFolder else { return }
-    for dx in [20, 14, 28, 40] as [CGFloat] {
-        drv.click(CGPoint(x: geo.listL + dx * drv.scale, y: geo.pane.minY * 0.5)); pause(0.6)
-        let rows = listRows(try drv.settled(), geo, drv.scale)
-        if f.rows.filter({ b in rows.contains { faceDistance($0.key, b.key) <= 5 } }).count * 2 >= f.rows.count { inFolder = nil; return }
-    }
-    throw Trouble.disturbed("не получается выйти из папки «\(f.row.name)», вернись к общему списку чатов вручную")
-}
-
 func export(_ row: Row, _ key: String, _ name: String, _ screen: String, _ list: Img) throws {
-    let kind = base[key]?["kind"] as? String ?? "личный", hasInput = base[key]?["input"] as? Bool ?? true
+    var kind = base[key]?["kind"] as? String ?? "личный", hasInput = base[key]?["input"] as? Bool ?? true
     let chat = Row(name: name, avatar: row.avatar, center: row.center, key: key)
     let safe = name.replacingOccurrences(of: "[/:\\\\*?\"<>|\\s]+", with: "_", options: .regularExpression)
     let dir = opt.out + "/chats/" + safe.prefix(50) + "_" + short(key), part = dir + ".part"
@@ -1309,9 +1394,13 @@ func export(_ row: Row, _ key: String, _ name: String, _ screen: String, _ list:
             // поля ввода нет, переписка занимает окно до самого низа
             var g = geo
             g.pane.size.height = drv.win.frame.height * drv.scale - 12 * drv.scale - g.pane.minY
-            if let c = try calibrate(), c.pane.maxY > geo.pane.maxY { g.pane.size.height = c.pane.maxY - g.pane.minY }
+            if let c = try calibrate() {
+                if abs(c.pane.maxY - geo.pane.maxY) < 8 * drv.scale { g = geo; hasInput = true }
+                else if c.pane.maxY > geo.pane.maxY { g.pane.size.height = c.pane.maxY - g.pane.minY }
+            }
             geo = g
         }
+        if hasInput && kind == "канал" && (base[key]?["folder"] as? String ?? "").isEmpty { kind = "личный"; base[key]?["kind"] = kind; base[key]?["real"] = true }
         defer { geo = usual }
         r = try exportChat(chat, part, channel: kind == "канал" || !hasInput)
     } catch Trouble.disturbed(let why) {
@@ -1319,7 +1408,7 @@ func export(_ row: Row, _ key: String, _ name: String, _ screen: String, _ list:
         log("  Помешали: \(why). Попытка \(fails[key]!) из 3"); pause(3)
         if why.contains("слуша") && opt.mode == "auto" { drv.background = false; log("Дальше работаю на переднем плане, мышь будет занята") }
         _ = closeViewer(baseWindows)
-        if let g = try? prepare() { geo = g }
+        refit()
         if fails[key]! < 3 { return }
         handled.insert(row.key)
     }
@@ -1328,12 +1417,9 @@ func export(_ row: Row, _ key: String, _ name: String, _ screen: String, _ list:
     if fm.fileExists(atPath: dir) { try fm.moveItem(atPath: dir, toPath: dir + "-old-\(Int(Date().timeIntervalSince1970))") }
     try fm.moveItem(atPath: part, toPath: dir)
     count += 1
-    if ok.gaps > 0 { problems.append("\(name): пропусков \(ok.gaps)") }
-    if ok.empty > 0 { problems.append("\(name): не распознано сообщений \(ok.empty), они видны в pages") }
-    if ok.phone { problems.append("\(name): WeChat пишет, что более старая история осталась в телефоне") }
     var e: [String: Any] = ["name": name, "kind": kind, "screen": screen, "dir": (dir as NSString).lastPathComponent, "messages": ok.messages]
     e["exact"] = ok.exact; e["texts"] = ok.texts; e["no_copy"] = ok.noCopy; e["links"] = ok.links; e["from"] = ok.from; e["to"] = ok.to
-    e["gaps"] = ok.gaps; e["photos"] = ok.photos; e["photos_full"] = ok.photosFull; e["phone"] = ok.phone
+    e["gaps"] = ok.gaps; e["photos"] = ok.photos; e["photos_full"] = ok.photosFull; e["phone"] = ok.phone; e["empty"] = ok.empty; e["cut"] = ok.cut; e["one_screen"] = ok.oneScreen
     progress[key] = e
     writeJSON(progress, progressPath); saveBase()
     let fromShot = ok.texts - ok.exact - ok.noCopy
@@ -1362,34 +1448,35 @@ func sweep(_ folder: String) throws {
         }
         idle = 0
         if exporting && (count >= opt.limit || Date().timeIntervalSince(startTime) > opt.minutes * 60) { stopped = true; return }
-        let known = base.first { ($0.value["kind"] as? String) == "папка" && sameKey($0.key, row.key) }
+        let known = base.first { ($0.value["kind"] as? String) == "папка" && faceDistance($0.key, row.key) <= 5 && distance(plain($0.key), plain(row.key)) <= 2 }
         if let o = opt.only, exporting, known == nil, !squash(row.name).contains(squash(o)) { handled.insert(row.key); continue }
-        if exporting, let f = known, !pending().contains(where: { base[$0]?["folder"] as? String == f.value["name"] as? String }) { handled.insert(row.key); continue }
+        if exporting, lap > 1, let f = known, !pending().contains(where: { base[$0]?["folder"] as? String == f.value["name"] as? String }) { handled.insert(row.key); continue }
         switch try open(row, whole) {
         case .moved:
             moves += 1
-            if moves > 20 { handled.insert(row.key); moves = 0; problems.append("\(row.name): строка всё время переезжает, пропущен") }
+            if moves > 20 { handled.insert(row.key); moves = 0; skipped = true; log("«\(row.name)»: строка всё время переезжает, пока пропускаю") }
         case .other:
             fails[row.key, default: 0] += 1
             if fails[row.key]! < 3 { _ = closeViewer(baseWindows); pause(1); continue }
             handled.insert(row.key)
             if !base.keys.contains(where: { sameKey($0, row.key) }) {
                 add(row.key, row.name, ["kind": "служебный", "folder": folder, "closed": true]); saveBase()
-                problems.append("\(row.name): не открывается как чат, посмотри вручную"); log("«\(row.name)» не открывается как чат")
+                log("«\(row.name)» не открывается как чат")
             }
         case .folder:
+            let title = known?.value["name"] as? String ?? row.name
+            setFolder(title, row.key, whole)
+            if known == nil { add(row.key, title, ["kind": "папка"]); saveBase(); log("Папка «\(title)», захожу внутрь") }
+            try sweep(title)
+            try leaveFolder(geo)
             handled.insert(row.key)
-            if known == nil { add(row.key, row.name, ["kind": "папка"]); log("Папка «\(row.name)», захожу внутрь") }
-            inFolder = (row, whole)
-            try sweep(row.name)
-            try leaveFolder()
         case .ok(let name, let members):
             moves = 0
             i = try drv.settled()
             let screen = fingerprint(i), id = identify(name, picture(row.key), screen, group: group)
             if id.new {
                 add(id.key, name, ["members": members, "folder": folder, "screen": screen, "foot": footprint(i)])
-                if exporting { classify() }
+                if exporting { if id.key.contains("~") { base[id.key]?["late"] = true }; classify() }
                 saveBase()
                 if exporting { log("Новый чат, его не было в переписи: \(name)") }
                 else { log("  \(base.count). \(name)\(members > 0 ? ", группа, \(members) участников" : "")") }
@@ -1401,24 +1488,24 @@ func sweep(_ folder: String) throws {
 }
 /// Проход с восстановлением после помех.
 func pass() -> Bool {
+    skipped = false
     for _ in 0..<6 {
-        do { try leaveFolder(); sweepNo += 1; try sweep(""); return true } catch {
+        do { try leaveFolder(geo); sweepNo += 1; try sweep(""); return !skipped } catch {
             log("Сбой при обходе списка: \(error)")
-            pause(3); if let g = try? prepare() { geo = g }
+            pause(3); refit()
         }
     }
-    problems.append("список чатов пройден не до конца")
     return false
 }
 
 if !baseComplete || opt.census {
     log("Перепись: открываю каждый чат по одному разу и собираю базу")
-    let a = pass()
-    handled = handled.filter { k in base.keys.contains { sameKey($0, k) } }
+    _ = pass()
+    handled = handled.filter { k in base.contains { $0.value["kind"] as? String != "папка" && sameKey($0.key, k) } }
     verify = true
     log("Проверяю список второй раз, не пропущен ли кто")
     let b = pass()
-    verify = false; baseComplete = a && b
+    verify = false; baseComplete = b
     classify(); saveBase()
 }
 log(summary())
@@ -1427,9 +1514,9 @@ log("База: \(opt.out)/base.csv")
 if !opt.census {
     exporting = true
     for n in 1...4 {
-        handled = []
+        handled = []; lap = n
         if n > 1 { log("Сверка с базой: не снято \(pending().count), прохожу список ещё раз") }
-        _ = pass()
+        walked = pass()
         if stopped || pending().isEmpty { break }
     }
 }
@@ -1460,10 +1547,22 @@ if opt.files && !stopped && !opt.census && opt.only == nil {
 
 saveBase()
 let total = progress.values.reduce(0) { $0 + ($1["messages"] as? Int ?? 0) }, left = pending()
+let closed = base.values.filter { $0["closed"] != nil }.compactMap { $0["name"] as? String }
+for v in progress.values {
+    let n = v["name"] as? String ?? "", gaps = v["gaps"] as? Int ?? 0, empty = v["empty"] as? Int ?? 0
+    if gaps > 0 { problems.append("\(n): пропусков \(gaps)") }
+    if empty > 0 { problems.append("\(n): не распознано сообщений \(empty), они видны в pages") }
+    if v["phone"] as? Bool == true { problems.append("\(n): WeChat пишет, что более старая история осталась в телефоне") }
+    if v["cut"] as? Bool == true { problems.append("\(n): надпись «Показать ещё» нажата 5 раз и ничего не открыла, проверь начало чата") }
+    if v["one_screen"] as? Bool == true { problems.append("\(n): снят один экран, проверить прокрутку было не на чем") }
+}
+problems += closed.map { "\($0): не открывается как чат, посмотри вручную" }
+if !baseComplete { problems.append("перепись прошла не до конца, при следующем запуске повторю") }
 var report = "\(summary())\nСнято чатов: \(progress.count) из \(exportable().count)\nСообщений: \(total)\nФайлов и видео из папки WeChat: \(fileCount)\n"
 if opt.census { report += "Это только перепись. Для выгрузки запусти без --census.\n" }
 else if stopped { report += "Остановлено по лимиту. Запусти ещё раз, продолжу со следующего чата.\n" }
-else { report += left.isEmpty ? "Сверка с базой: сняты все чаты.\n" : "Сверка с базой: НЕ СНЯТЫ \(left.count): " + left.compactMap { base[$0]?["name"] as? String }.joined(separator: ", ") + "\n" }
+else if left.isEmpty && baseComplete && walked { report += closed.isEmpty ? "Сверка с базой: сняты все чаты.\n" : "Сверка с базой: сняты все чаты, которые открываются. Не открылись: \(closed.joined(separator: ", ")).\n" }
+else { report += left.isEmpty ? "Сверка с базой: всё найденное снято, но список чатов пройден не до конца. Запусти ещё раз.\n" : "Сверка с базой: НЕ СНЯТЫ \(left.count): " + left.compactMap { base[$0]?["name"] as? String }.joined(separator: ", ") + "\n" }
 for v in progress.values.sorted(by: { ($0["name"] as? String ?? "") < ($1["name"] as? String ?? "") }) {
     let all = v["texts"] as? Int ?? 0, exact = v["exact"] as? Int ?? 0, cards = v["no_copy"] as? Int ?? 0, shot = all - exact - cards
     report += "- \(v["name"] ?? ""): сообщений \(v["messages"] ?? 0), с \(v["from"] ?? "?") по \(v["to"] ?? "?"), текст скопирован точно \(exact), карточек и файлов \(cards), прочитано со снимка \(shot), пропусков \(v["gaps"] ?? 0)\n"

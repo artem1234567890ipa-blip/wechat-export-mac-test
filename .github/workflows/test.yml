@@ -1,8 +1,8 @@
 name: test
 on:
-  push: {paths: [src/**, test/FakeWeChat.swift, test/check.py, test/only.txt, .github/workflows/test.yml]}
+  push: {paths: [src/**, test/FakeWeChat.swift, test/check.py, test/only.txt, test/matrix.json, .github/workflows/test.yml]}
   workflow_dispatch: {}
-concurrency: {group: test, cancel-in-progress: true}
+concurrency: {group: "test-${{ github.sha }}"}
 jobs:
   pick:
     runs-on: ubuntu-latest
@@ -40,6 +40,11 @@ jobs:
           if [ "${{ matrix.cover }}" = 1 ]; then open -a TextEdit; sleep 3; fi
           screencapture -x screen.png
           if [ -n "${{ matrix.first }}" ]; then ./wechat_export --out $PWD/result ${{ matrix.args }} ${{ matrix.first }}; fi
+          if [ "${{ matrix.kill }}" = 1 ]; then
+            ./wechat_export --out $PWD/result ${{ matrix.args }} & K=$!
+            for _ in $(seq 90); do grep -q folder fake.log && break; sleep 1; done
+            sleep 6; kill -9 $K; wait $K || true; echo "ОБРЫВ внутри папки"; cat result/folder.json
+          fi
           ./wechat_export --out $PWD/result ${{ matrix.args }}
           case "${{ matrix.args }}" in *--no-files*) ;; *) find result/files -type f; test "$(find result/files -type f | wc -l)" -eq 2;; esac
       - name: check
