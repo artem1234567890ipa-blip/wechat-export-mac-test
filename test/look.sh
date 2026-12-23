@@ -6,12 +6,12 @@ D=$1; B=$(cat $D/base.json $D/base.csv $D/progress.json | shasum); bad=0
 while IFS=$'\t' read -r n name kind; do
   if [ "$kind" = папка ]; then
     ./wechat_export --out $D --look $n > look.log; grep "снимок" look.log
-    grep -qF "Папка «$name», снимок 1" look.log || { echo "ПРОВЕРКА НЕ ОТКРЫЛА ПАПКУ: $n $name"; tail -5 look.log; bad=1; }
+    grep -qF "Папка «${name}», снимок 1" look.log || { echo "ПРОВЕРКА НЕ ОТКРЫЛА ПАПКУ: $n $name"; tail -5 look.log; bad=1; }
     continue
   fi
   for o in "" --oldest; do
     ./wechat_export --out $D --look $n $o > look.log; grep "Снимок" look.log | tail -1
-    grep -qF "чат «$name»" look.log || { echo "ПРОВЕРКА ОТКРЫЛА НЕ ТО: $n $name $o"; tail -5 look.log; bad=1; }
+    grep -qF "чат «${name}»" look.log || { echo "ПРОВЕРКА ОТКРЫЛА НЕ ТО: $n $name $o"; tail -5 look.log; bad=1; }
   done
 done < <(python3 - $D <<'P'
 import csv, sys

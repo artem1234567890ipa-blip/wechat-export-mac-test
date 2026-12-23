@@ -1603,7 +1603,7 @@ if looking {
         let target = all[n - 1].key, folder = all[n - 1].value["kind"] as? String == "папка"
         if folder { lookFolder = target }
         // остальные чаты считаем снятыми, тогда обход откроет только нужный; на диск это не пишется
-        for e in all where e.key != target && progress[e.key] == nil { progress[e.key] = [:] }
+        for e in all where e.key != target && progress[e.key] == nil && e.value["kind"] as? String != "папка" { progress[e.key] = [:] }
         progress[target] = nil
         opt.only = nil; opt.limit = .max; exporting = true; lap = folder ? 1 : 2
         _ = pass(); ok = lookOK
@@ -1676,7 +1676,7 @@ for v in progress.values {
 }
 problems += closed.map { "\($0): не открывается как чат, посмотри вручную" }
 if !baseComplete { problems.append("перепись прошла не до конца, при следующем запуске повторю") }
-var report = "\(summary())\nСнято чатов: \(progress.count) из \(exportable().count)\nСообщений: \(total)\nФайлов и видео из папки WeChat: \(fileCount)\n"
+var report = "\(summary())\nСнято чатов: \(exportable().filter { progress[$0.key] != nil }.count) из \(exportable().count)\nСообщений: \(total)\nФайлов и видео из папки WeChat: \(fileCount)\n"
 if opt.census { report += "Это только перепись. Для выгрузки запусти без --census.\n" }
 else if stopped { report += "Остановлено по лимиту. Запусти ещё раз, продолжу со следующего чата.\n" }
 else if left.isEmpty && baseComplete && walked { report += closed.isEmpty ? "Сверка с базой: сняты все чаты.\n" : "Сверка с базой: сняты все чаты, которые открываются. Не открылись: \(closed.joined(separator: ", ")).\n" }
