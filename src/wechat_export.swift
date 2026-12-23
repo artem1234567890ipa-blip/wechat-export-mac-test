@@ -772,8 +772,8 @@ func pressSystemMenu(_ m: Win) -> MenuPress {
 func copyMessage(_ px: CGPoint) -> Clip? {
     let missed = copyMisses
     if let c = copyOnce(px) { return c }
-    // прошлое меню могло ещё закрываться: одна спокойная повторная попытка
-    if copyHits > 0 && !exactOff { pause(0.3); if let c = copyOnce(px) { copyMisses = missed; return c } }
+    // прошлое меню или просмотр фото могли ещё закрываться: спокойно пробуем снова
+    for wait in [0.3, 0.9] where copyHits > 0 && !exactOff { pause(wait); if let c = copyOnce(px) { copyMisses = missed; return c } }
     copyMisses = min(copyMisses, missed + 1)
     return nil
 }
