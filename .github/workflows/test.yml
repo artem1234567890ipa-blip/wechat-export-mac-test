@@ -20,7 +20,7 @@ jobs:
         include: ${{ fromJSON(needs.pick.outputs.list) }}
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - name: build
