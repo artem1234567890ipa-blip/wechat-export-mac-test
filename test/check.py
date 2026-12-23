@@ -66,6 +66,8 @@ for t in truth:
         if lost or dup or order != sorted(order) or g["gaps"]:
             bad.append(line)
         continue
+    if not t.get("channel") and any(a["kind"] in ("image", "video", "gif") and b.get("text") for a, b in zip(real, mine)):
+        bad.append(f"{t['name']}: текст с фото попал в переписку")
     if any(a["kind"] == "text" and not b.get("exact") for a, b in zip(real, mine)):
         loose.append(t["name"])
     if len(real) != len(mine) or lost or dup or order != sorted(order) or side or author or wrong or g["gaps"] or len(files) != len(media) or len(full) != len(files) or miss:

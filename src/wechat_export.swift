@@ -843,7 +843,7 @@ struct Copied { var y: Int, h: Int, x: CGFloat, clip: Clip }
 
 struct Seen { var text: String, x: CGFloat, y: Int, w: CGFloat, h: CGFloat, fy: Int, frame: Int, conf: Float, plain: Bool }
 struct Face { var y: Int, me: Bool, file: String }
-struct Media { var y: Int, h: Int, x: CGFloat, file: String?, kind: String }
+struct Media { var y: Int, h: Int, x: CGFloat, w: CGFloat, file: String?, kind: String }
 struct ChatResult { var messages = 0, exact = 0, texts = 0, noCopy = 0, from = "", to = "", phone = false, cut = false, oneScreen = false, links = 0, empty = 0, gaps = 0, photos = 0, photosFull = 0, frames = 0 }
 
 /// Столбец аватарок у левого (или правого) края переписки.
@@ -962,18 +962,19 @@ func exportChat(_ row: Row, _ dir: String, channel: Bool = false) throws -> Chat
             var hist: [Int: Int] = [:], n = 0
             for yy in stride(from: Int(r.minY), to: Int(r.maxY), by: 3) { for xx in stride(from: Int(r.minX), to: Int(r.maxX), by: 3) { let c = i.at(xx, yy); hist[(c.r >> 4) << 8 | (c.g >> 4) << 4 | c.b >> 4, default: 0] += 1; n += 1 } }
             let share = Double(hist.values.max() ?? 0) / Double(max(n, 1))
-            if share > 0.45, opt.exact, !exactOff, whole || r.height > CGFloat(H) * 0.45,
+            if share > 0.45 || channel, opt.exact, !exactOff, whole || r.height > CGFloat(H) * 0.45,
                tried.suffix(80).filter({ abs($0.0 - y) < Int(14 * s) && abs($0.1 - r.minX) < 14 * s }).count < 2 {
                 let missed = copyMisses
                 let at = CGPoint(x: r.midX, y: r.minY + min(r.height / 2, 60 * s))
                 if let c = copyMessage(at) { copied.append(Copied(y: y, h: Int(r.height), x: r.minX, clip: c)) }
                 for _ in 0..<(copyMisses > missed ? 1 : 2) { tried.append((y, r.minX)) }
+                if channel { copyMisses = missed }
                 if copyHits == 0 && copyMisses >= 6 && !(opt.mode == "auto" && drv.background) { exactOff = true; log("Меню «Копировать» не срабатывает, беру текст распознаванием") }
             }
             guard whole, r.width > 48 * s, r.height > 48 * s else { continue }
-            if media.suffix(60).contains(where: { abs($0.y - y) < Int(14 * s) && abs($0.x - r.minX) < 14 * s }) { continue }
+            if media.suffix(60).contains(where: { abs($0.y - y) < Int(14 * s) && abs($0.x + p.minX - r.minX) < 14 * s }) { continue }
             var kind = "photo"
-            if share > 0.45 {
+            if share > 0.45 && !(channel && r.height > 90 * s) {
                 // однотонное: это пузырь или карточка, кроме снимков документов с мелким текстом
                 guard r.height > 90 * s, hist.count > 24, let c = i.crop(r) else { continue }
                 let hs = ocrPass(c, ["zh-Hans", "en-US"]).map { $0.box.height }.sorted()
@@ -985,7 +986,7 @@ func exportChat(_ row: Row, _ dir: String, channel: Bool = false) throws -> Chat
             let base = String(format: "%@/photos/p%05d", dir, res.photos)
             if opt.photos && !viewerBroken && !channel { file = grabMedia(CGPoint(x: r.midX, y: r.midY), base) }
             if file != nil { res.photosFull += 1 } else if let c = i.crop(r) { file = base + "-chat.png"; savePNG(c, file!) }
-            media.append(Media(y: y, h: Int(r.height), x: r.minX, file: file.map { "photos/" + ($0 as NSString).lastPathComponent }, kind: kind))
+            media.append(Media(y: y, h: Int(r.height), x: r.minX - p.minX, w: r.width, file: file.map { "photos/" + ($0 as NSString).lastPathComponent }, kind: kind))
         }
         // текст
         let ox = CGFloat(cols.0?.upperBound ?? 0), oy = CGFloat(cols.1?.upperBound ?? 0)
@@ -1078,7 +1079,7 @@ func exportChat(_ row: Row, _ dir: String, channel: Bool = false) throws -> Chat
         }
         if !dup { near[b, default: []].append(lines.count); lines.append(t) }
     }
-    lines.removeAll { t in media.contains { m in t.y > m.y - 2 && t.y < m.y + m.h && t.x > m.x - 4 && m.kind == "photo" && t.x < m.x + 400 * s && !t.plain } }
+    if !channel { lines.removeAll { t in media.contains { m in t.y > m.y - 2 && t.y < m.y + m.h && t.x > m.x - 4 && m.kind == "photo" && t.x < m.x + m.w && !t.plain } } }
     lines.sort { ($0.y, $0.x) < ($1.y, $1.x) }
     faces.sort { $0.y < $1.y }
 
@@ -1252,34 +1253,59 @@ func grid(_ i: Img, _ p: CGRect, _ nx: Int, _ ny: Int) -> String {
     return o
 }
 func fingerprint(_ i: Img) -> String { var p = geo.pane; p.size.height *= 0.8; return grid(i, p, 12, 12) }
-/// Полоса под перепиской: у обычных чатов там панель поля ввода, у каналов её нет.
-func footprint(_ i: Img) -> String { grid(i, CGRect(x: geo.pane.minX, y: geo.pane.maxY - 1, width: geo.pane.width, height: 44 * drv.scale), 32, 6) }
+/// Область под перепиской: клетки, где что-то нарисовано. У обычных чатов там значки поля ввода, у каналов их нет.
+func footprint(_ i: Img) -> String {
+    let c = 10 * drv.scale, x0 = geo.pane.minX, y0 = geo.pane.maxY + 2 * drv.scale
+    var o = ""
+    for cy in 0..<13 { for cx in 0..<32 {
+        var lo = 999, hi = 0
+        for y in stride(from: Int(y0 + CGFloat(cy) * c), to: min(i.h, Int(y0 + CGFloat(cy + 1) * c)), by: 2) {
+            for x in stride(from: Int(x0 + CGFloat(cx) * c), to: min(i.w, Int(x0 + CGFloat(cx + 1) * c)), by: 2) { let l = i.lum(x, y); lo = min(lo, l); hi = max(hi, l) }
+        }
+        o += hi - lo > 24 ? "1" : "0"
+    } }
+    return o
+}
 func screenGap(_ a: String, _ b: String) -> Int {
     let p = bytes(a), q = bytes(b)
     return p.count == q.count && !p.isEmpty ? zip(p, q).reduce(0) { $0 + abs($1.0 - $1.1) } : 99999
 }
 func sameFoot(_ a: String, _ b: String) -> Bool {
-    let p = bytes(a), q = bytes(b)
-    return p.count == q.count && !p.isEmpty && zip(p, q).filter { abs($0 - $1) > 10 }.count * 100 <= p.count * 6
+    let z = zip(a, b), union = z.filter { $0 == "1" || $1 == "1" }.count
+    return z.filter { $0 != $1 }.count * 4 <= union
+}
+/// Значки обычного поля ввода на месте. Черновик может добавить лишнего, а карточки канала закрывают почти всё.
+func hasInputBar(_ foot: String, _ sample: [Character]) -> Bool {
+    let f = Array(foot), size = sample.filter { $0 == "1" }.count, busy = f.filter { $0 == "1" }.count
+    if size < 4 { return busy <= 12 }
+    let hit = zip(sample, f).filter { $0 == "1" && $1 == "1" }.count
+    return hit * 10 >= size * 7 && (busy - hit) * 100 <= f.count * 35
 }
 
 // MARK: - База: что вообще есть в WeChat
 
 let kinds = ["личный", "группа", "канал", "служебный"]
 let serviceNames: Set<String> = ["文件传输助手", "filetransfer", "微信团队", "wechatteam", "weixinteam", "微信支付", "wechatpay", "weixinpay", "服务通知", "servicenotifications", "servicenotification", "qq邮箱提醒", "腾讯新闻", "tencentnews", "передачафайлов"]
+/// В этих разделах только карточки, нажимать на них незачем.
+let cardsOnly: Set<String> = ["微信支付", "wechatpay", "weixinpay", "服务通知", "servicenotifications", "servicenotification", "腾讯新闻", "tencentnews"]
 func classify() {
     let chats = base.filter { ($0.value["kind"] as? String) != "папка" && $0.value["foot"] is String }
     let foot = { (k: String) -> String in base[k]?["foot"] as? String ?? "" }
     // образец обычного поля ввода: берём у групп, а если групп нет, самый частый вид
     var normal = chats.filter { ($0.value["members"] as? Int ?? 0) > 0 }.keys.map(foot)
     if normal.isEmpty {
-        let some = chats.keys.sorted().prefix(40).map(foot)
-        let votes = some.map { a in some.filter { sameFoot(a, $0) }.count }
-        if let top = votes.indices.max(by: { votes[$0] < votes[$1] }) { normal = [some[top]] }
+        let some: [String] = chats.keys.sorted().prefix(60).map(foot)
+        let packs: [[String]] = some.map { a in some.filter { b in sameFoot(a, b) } }
+        normal = packs.max { a, b in a.count < b.count } ?? []
     }
-    normal = normal.reduce(into: [String]()) { all, f in if all.count < 8 && !all.contains(where: { sameFoot($0, f) }) { all.append(f) } }
+    let marks: [[Character]] = normal.map { Array($0) }
+    var sample = [Character](repeating: "0", count: 416)
+    for k in sample.indices {
+        let votes = marks.filter { m in k < m.count && m[k] == "1" }.count
+        if votes > 0 && votes * 10 >= marks.count * 6 { sample[k] = "1" }
+    }
     for (k, v) in chats {
-        let mine = foot(k), usual = normal.contains { sameFoot($0, mine) }
+        let usual = hasInputBar(foot(k), sample)
         let folder = squash(v["folder"] as? String ?? ""), channels = ["订阅", "公众", "服务号", "subscription", "official", "подписк"].contains { folder.contains($0) }
         let kind: String
         if serviceNames.contains(plain(k)) { kind = "служебный" }
@@ -1403,7 +1429,7 @@ func export(_ row: Row, _ key: String, _ name: String, _ screen: String, _ list:
         }
         if hasInput && kind == "канал" && (base[key]?["folder"] as? String ?? "").isEmpty { kind = "личный"; base[key]?["kind"] = kind; base[key]?["real"] = true }
         defer { geo = usual }
-        r = try exportChat(chat, part, channel: kind == "канал" || !hasInput)
+        r = try exportChat(chat, part, channel: kind == "канал" || !hasInput || cardsOnly.contains(plain(key)))
     } catch Trouble.disturbed(let why) {
         fails[key, default: 0] += 1
         log("  Помешали: \(why). Попытка \(fails[key]!) из 3"); pause(3)

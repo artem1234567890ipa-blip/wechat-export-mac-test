@@ -54,6 +54,8 @@ func photo(_ seed: Int, _ size: NSSize) -> NSImage {
         let w = CGFloat(r() % 100) / 400 * size.width + 8
         NSBezierPath(ovalIn: NSRect(x: CGFloat(r() % 100) / 100 * size.width, y: CGFloat(r() % 100) / 100 * size.height, width: w, height: w)).fill()
     }
+    // надпись внутри фото: в текст переписки она попасть не должна
+    ("SCREEN TEXT" as NSString).draw(at: NSPoint(x: size.width * 0.15, y: size.height * 0.45), withAttributes: [.font: NSFont.boldSystemFont(ofSize: size.width / 9), .foregroundColor: NSColor.white])
     NSGraphicsContext.restoreGraphicsState()
     let im = NSImage(size: size); im.addRepresentation(rep); return im
 }
