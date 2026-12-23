@@ -965,7 +965,8 @@ func exportChat(_ row: Row, _ dir: String, channel: Bool = false) throws -> Chat
             }
             let r = CGRect(x: gx0 + x0 * cell, y: Int(p.minY) + y0 * cell, width: (x1 - x0 + 1) * cell, height: (y1 - y0 + 1) * cell)
             guard r.width > 20 * s, r.height > 24 * s, y0 > 0, q.count * 10 > (x1 - x0 + 1) * (y1 - y0 + 1) * 6 else { continue }
-            let whole = y1 < ch - 1 && y1 * cell < floor, y = top + y0 * cell
+            // самая новая публикация канала прижата к низу окна, ниже неё ничего нет
+            let whole = (y1 < ch - 1 || (channel && fresh == H)) && y1 * cell < floor, y = top + y0 * cell
             var hist: [Int: Int] = [:], n = 0
             for yy in stride(from: Int(r.minY), to: Int(r.maxY), by: 3) { for xx in stride(from: Int(r.minX), to: Int(r.maxX), by: 3) { let c = i.at(xx, yy); hist[(c.r >> 4) << 8 | (c.g >> 4) << 4 | c.b >> 4, default: 0] += 1; n += 1 } }
             let share = Double(hist.values.max() ?? 0) / Double(max(n, 1))
@@ -1158,7 +1159,7 @@ func exportChat(_ row: Row, _ dir: String, channel: Bool = false) throws -> Chat
         // публикации канала идут без аватарок: собираем соседние строки в одну запись
         var joined: [Out] = []
         for o in all {
-            if var l = joined.last, !l.system, !o.system, l.author == "?" || l.author == row.name, let end = l.lines.last.map({ $0.y + Int($0.h) }) ?? l.media.last.map({ $0.y + $0.h }), o.y - end < Int(34 * s) {
+            if var l = joined.last, !l.system, !o.system, l.author == "?" || l.author == row.name, let end = (l.lines.map { $0.y + Int($0.h) } + l.media.map { $0.y + $0.h }).max(), o.y - end < Int(34 * s) {
                 l.lines += o.lines; l.media += o.media; joined[joined.count - 1] = l
             } else { joined.append(o) }
         }
@@ -1488,7 +1489,7 @@ func look(_ name: String) throws {
     }
     for k in 1...opt.screens {
         let path = String(format: "%@/look/chat_%03d_%@_%d.jpg", opt.out, n, opt.oldest ? "oldest" : "newest", k)
-        if let c = i.crop(CGRect(x: geo.listR, y: 0, width: CGFloat(i.w) - geo.listR, height: p.maxY)) { saveJPG(c, path) }
+        if let c = i.crop(CGRect(x: geo.listR, y: 0, width: CGFloat(i.w) - geo.listR, height: CGFloat(i.h))) { saveJPG(c, path) }
         log("Снимок \(k), чат «\(name)»: \(path)")
         drv.scroll(at, (opt.oldest ? -1 : 1) * p.height * 0.8 / s)
         let b = try drv.settled(p)
