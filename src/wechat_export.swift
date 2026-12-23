@@ -1676,7 +1676,7 @@ for v in progress.values {
 }
 problems += closed.map { "\($0): не открывается как чат, посмотри вручную" }
 if !baseComplete { problems.append("перепись прошла не до конца, при следующем запуске повторю") }
-var report = "\(summary())\nСнято чатов: \(exportable().filter { progress[$0.key] != nil }.count) из \(exportable().count)\nСообщений: \(total)\nФайлов и видео из папки WeChat: \(fileCount)\n"
+var report = "\(summary())\nСнято чатов: \(exportable().filter { progress[$0] != nil }.count) из \(exportable().count)\nСообщений: \(total)\nФайлов и видео из папки WeChat: \(fileCount)\n"
 if opt.census { report += "Это только перепись. Для выгрузки запусти без --census.\n" }
 else if stopped { report += "Остановлено по лимиту. Запусти ещё раз, продолжу со следующего чата.\n" }
 else if left.isEmpty && baseComplete && walked { report += closed.isEmpty ? "Сверка с базой: сняты все чаты.\n" : "Сверка с базой: сняты все чаты, которые открываются. Не открылись: \(closed.joined(separator: ", ")).\n" }
