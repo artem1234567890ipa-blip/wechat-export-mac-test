@@ -1,5 +1,6 @@
 #!/bin/bash
 # Проверка режима --look: по каждому номеру из базы открылся именно этот чат, выгрузка при этом не изменилась.
+export LC_ALL=en_US.UTF-8
 D=$1; B=$(cat $D/base.json $D/base.csv $D/progress.json | shasum); bad=0
 ./wechat_export --out $D --look-list || bad=1
 while IFS=$'\t' read -r n name kind; do

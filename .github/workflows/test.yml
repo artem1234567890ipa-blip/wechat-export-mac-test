@@ -42,7 +42,7 @@ jobs:
           if [ -n "${{ matrix.first }}" ]; then ./wechat_export --out $PWD/result ${{ matrix.args }} ${{ matrix.first }}; fi
           if [ "${{ matrix.kill }}" = 1 ]; then
             ./wechat_export --out $PWD/result ${{ matrix.args }} & K=$!
-            for _ in $(seq 90); do grep -q folder fake.log && break; sleep 1; done
+            for _ in $(seq 400); do grep -q folder fake.log && break; sleep 1; done
             sleep 6; kill -9 $K; wait $K || true; echo "ОБРЫВ внутри папки"; cat result/folder.json
           fi
           ./wechat_export --out $PWD/result ${{ matrix.args }}
