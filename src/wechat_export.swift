@@ -8,6 +8,8 @@
 // Сборка и запуск: ./run.command  (или swiftc -O wechat_export.swift -o wechat_export && ./wechat_export)
 // Ключи: --check, --only "имя", --limit N, --mode auto|background|foreground, --minutes N,
 //        --out папка, --no-photos, --no-files, --no-copy, --redo, --census (только перепись чатов)
+// Для проверки готовой выгрузки: --look-list (снимки списка чатов), --look N [--oldest] [--screens K]
+//        (снимки начала или конца чата с номером N из base.csv). Ничего не выгружают и базу не меняют.
 //
 // Порядок: 1) перепись: открывает каждый чат, определяет, личный это чат, группа, канал или служебный, и
 // собирает базу base.csv; 2) выгрузка каждого чата из базы; 3) сверка: повторные проходы, пока в базе есть неснятые.
@@ -24,6 +26,7 @@ struct Options {
     var out = NSHomeDirectory() + "/wechat-export-full"
     var mode = "auto", only: String?, limit = Int.max, minutes = Double.infinity
     var photos = true, files = true, exact = true, redo = false, check = false, census = false
+    var look: Int?, lookList = false, oldest = false, screens = 2
 }
 var opt = Options()
 do {
@@ -46,6 +49,10 @@ do {
         case "--redo": opt.redo = true
         case "--check": opt.check = true
         case "--census": opt.census = true
+        case "--look": opt.look = Int(value(k)) ?? 0
+        case "--look-list": opt.lookList = true
+        case "--oldest": opt.oldest = true
+        case "--screens": opt.screens = min(max(Int(value(k)) ?? 2, 1), 10)
         default: print("Неизвестный ключ \(k)"); exit(2)
         }
     }
@@ -1185,7 +1192,8 @@ func exportChat(_ row: Row, _ dir: String, channel: Bool = false) throws -> Chat
 
 
 var progress = (readJSON(progressPath) as? [String: [String: Any]]) ?? [:]
-if opt.redo { progress = [:] }
+if opt.redo { progress = progress.filter { v in opt.only.map { !squash(v.value["name"] as? String ?? "").contains(squash($0)) } ?? false } }
+let looking = opt.look != nil || opt.lookList
 var exporting = false, lap = 0, skipped = false, walked = true
 var handled = Set<String>(), problems: [String] = [], count = 0, stopped = false
 
@@ -1334,11 +1342,12 @@ func summary() -> String {
     let n = { (k: String) in base.values.filter { $0["kind"] as? String == k }.count }
     return "В базе чатов: \(base.count - n("папка")). Личных \(n("личный")), групп \(n("группа")), каналов \(n("канал")), служебных \(n("служебный"))" + (n("папка") > 0 ? ". Папок со свёрнутыми чатами \(n("папка"))" : "")
 }
+func ordered() -> [(key: String, value: [String: Any])] { base.sorted { ($0.value["order"] as? Int ?? 0) < ($1.value["order"] as? Int ?? 0) } }
 func saveBase() {
+    if looking { return }
     writeJSON(["complete": baseComplete, "chats": base], basePath)
     var csv = "\u{feff}№;Имя;Тип;Участников;Папка;Статус;Сообщений;С;По;Текст скопирован точно;Ссылок;Фото и видео;Пропусков;Где лежит\n"
-    let sorted = base.sorted { ($0.value["order"] as? Int ?? 0) < ($1.value["order"] as? Int ?? 0) }
-    for (n, e) in sorted.enumerated() {
+    for (n, e) in ordered().enumerated() {
         let v = e.value, d = progress[e.key]
         func t(_ x: Any?) -> String { "\"" + (x.map { "\($0)" } ?? "").replacingOccurrences(of: "\"", with: "\"\"") + "\"" }
         let status = v["kind"] as? String == "папка" ? "папка" : d != nil ? "снят" : v["closed"] != nil ? "не открывается" : "ещё не снят"
@@ -1463,6 +1472,47 @@ func export(_ row: Row, _ key: String, _ name: String, _ screen: String, _ list:
     log("  Ссылок \(ok.links), фото и видео \(ok.photos) (открыто \(ok.photosFull)), пропусков \(ok.gaps), экранов \(ok.frames), \(Int(Date().timeIntervalSince(t0))) с")
 }
 
+/// Снимки открытого чата для проверки: самые новые или самые старые сообщения.
+func look(_ name: String) throws {
+    let s = drv.scale, p = geo.pane, at = CGPoint(x: p.midX, y: p.midY), n = opt.look ?? 0
+    var i = try drv.settled(p), same = 0, res = ChatResult(), pressed = 0
+    while same < (opt.oldest ? 5 : 2) {
+        drv.scroll(at, (opt.oldest ? 1 : -1) * p.height * 3 / s)
+        let b = try drv.settled(p)
+        if still(i, b, p) {
+            same += 1
+            if opt.oldest && same == 2 && pressed < 5 && pressMore(b, p, &res, false) { pressed += 1; same = 0 }
+            if opt.oldest { pause(0.6) }
+        } else { same = 0; pressed = 0 }
+        i = b
+    }
+    for k in 1...opt.screens {
+        let path = String(format: "%@/look/chat_%03d_%@_%d.jpg", opt.out, n, opt.oldest ? "oldest" : "newest", k)
+        if let c = i.crop(CGRect(x: geo.listR, y: 0, width: CGFloat(i.w) - geo.listR, height: p.maxY)) { saveJPG(c, path) }
+        log("Снимок \(k), чат «\(name)»: \(path)")
+        drv.scroll(at, (opt.oldest ? -1 : 1) * p.height * 0.8 / s)
+        let b = try drv.settled(p)
+        if still(i, b, p) { break }
+        i = b
+    }
+}
+/// Снимки всего списка чатов сверху вниз.
+func lookList() throws {
+    let r = CGRect(x: geo.listL, y: 0, width: geo.listR - geo.listL, height: drv.win.frame.height * drv.scale)
+    var i = try drv.settled(), n = 0
+    for _ in 0..<200 { drv.scroll(listPoint(), 3000); let b = try drv.settled(); if still(i, b, r) { break }; i = b }
+    while n < 200 {
+        n += 1
+        let path = String(format: "%@/look/list_%03d.jpg", opt.out, n)
+        if let c = i.crop(r) { saveJPG(c, path) }
+        log("Список, снимок \(n): \(path)")
+        drv.scroll(listPoint(), -drv.win.frame.height * 0.7)
+        let b = try drv.settled()
+        if still(i, b, r) { break }
+        i = b
+    }
+}
+
 /// Один проход списка сверху вниз. При переписи каждый новый чат попадает в базу, при выгрузке снимается.
 func sweep(_ folder: String) throws {
     let outer = (lastSeen, screenNo)
@@ -1486,6 +1536,10 @@ func sweep(_ folder: String) throws {
         if exporting && (count >= opt.limit || Date().timeIntervalSince(startTime) > opt.minutes * 60) { stopped = true; return }
         let known = base.first { ($0.value["kind"] as? String) == "папка" && faceDistance($0.key, row.key) <= 5 && distance(plain($0.key), plain(row.key)) <= 2 }
         if let o = opt.only, exporting, known == nil, !squash(row.name).contains(squash(o)) { handled.insert(row.key); continue }
+        if looking, known == nil, let k = pending().first {
+            let a = plain(row.key), b = plain(k)
+            if faceDistance(k, row.key) > 5 || !(a.hasPrefix(b) || b.hasPrefix(a)) { handled.insert(row.key); continue }
+        }
         if exporting, lap > 1, let f = known, !pending().contains(where: { base[$0]?["folder"] as? String == f.value["name"] as? String }) { handled.insert(row.key); continue }
         switch try open(row, whole) {
         case .moved:
@@ -1518,6 +1572,7 @@ func sweep(_ folder: String) throws {
                 else { log("  \(base.count). \(name)\(members > 0 ? ", группа, \(members) участников" : "")") }
             }
             if !exporting || progress[id.key] != nil { handled.insert(row.key); continue }
+            if looking { try look(name); stopped = true; return }
             try export(row, id.key, name, screen, i)
         }
     }
@@ -1532,6 +1587,26 @@ func pass() -> Bool {
         }
     }
     return false
+}
+
+if looking {
+    try? fm.createDirectory(atPath: opt.out + "/look", withIntermediateDirectories: true)
+    var ok = false
+    if opt.lookList { ok = (try? leaveFolder(geo)) != nil && (try? lookList()) != nil }
+    else {
+        let all = ordered(), n = opt.look ?? 0
+        guard n >= 1, n <= all.count, all[n - 1].value["foot"] is String else { die("чат с номером \(n) открыть нельзя: его нет в base.csv или это папка") }
+        let target = all[n - 1].key
+        // остальные чаты считаем снятыми, тогда обход откроет только нужный; на диск это не пишется
+        for e in all where e.key != target && progress[e.key] == nil { progress[e.key] = [:] }
+        progress[target] = nil
+        opt.only = nil; opt.limit = .max; exporting = true; lap = 2
+        _ = pass(); ok = stopped
+        try? leaveFolder(geo)
+    }
+    try? fm.removeItem(atPath: tmpDir)
+    if !ok { die("не удалось открыть нужное в WeChat") }
+    exit(0)
 }
 
 if !baseComplete || opt.census {

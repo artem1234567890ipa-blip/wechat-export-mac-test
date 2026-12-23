@@ -1,6 +1,6 @@
 name: test
 on:
-  push: {paths: [src/**, test/FakeWeChat.swift, test/check.py, test/only.txt, test/matrix.json, .github/workflows/test.yml]}
+  push: {paths: [src/**, test/FakeWeChat.swift, test/check.py, test/only.txt, test/matrix.json, test/look.sh, .github/workflows/test.yml]}
   workflow_dispatch: {}
 concurrency: {group: "test-${{ github.sha }}"}
 jobs:
@@ -50,6 +50,9 @@ jobs:
       - name: check
         if: always()
         run: python3 test/check.py truth.json result clicks.log ${{ matrix.check }}
+      - name: look
+        if: matrix.look
+        run: bash test/look.sh result
       - uses: actions/upload-artifact@v4
         if: always()
         with:
