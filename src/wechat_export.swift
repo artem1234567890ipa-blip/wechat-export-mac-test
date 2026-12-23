@@ -1195,6 +1195,7 @@ func exportChat(_ row: Row, _ dir: String, channel: Bool = false) throws -> Chat
 var progress = (readJSON(progressPath) as? [String: [String: Any]]) ?? [:]
 if opt.redo { progress = progress.filter { v in opt.only.map { !squash(v.value["name"] as? String ?? "").contains(squash($0)) } ?? false } }
 let looking = opt.look != nil || opt.lookList
+var lookFolder: String?, looked = false
 var exporting = false, lap = 0, skipped = false, walked = true
 var handled = Set<String>(), problems: [String] = [], count = 0, stopped = false
 
@@ -1498,15 +1499,15 @@ func look(_ name: String) throws {
     }
 }
 /// Снимки всего списка чатов сверху вниз.
-func lookList() throws {
+func lookList(_ folder: String? = nil) throws {
     let r = CGRect(x: geo.listL, y: 0, width: geo.listR - geo.listL, height: drv.win.frame.height * drv.scale)
     var i = try drv.settled(), n = 0
     for _ in 0..<200 { drv.scroll(listPoint(), 3000); let b = try drv.settled(); if still(i, b, r) { break }; i = b }
     while n < 200 {
         n += 1
-        let path = String(format: "%@/look/list_%03d.jpg", opt.out, n)
+        let path = opt.out + "/look/" + (folder == nil ? "list" : "folder_\(opt.look ?? 0)") + String(format: "_%03d.jpg", n)
         if let c = i.crop(r) { saveJPG(c, path) }
-        log("Список, снимок \(n): \(path)")
+        log("\(folder.map { "Папка «\($0)»" } ?? "Список"), снимок \(n): \(path)")
         drv.scroll(listPoint(), -drv.win.frame.height * 0.7)
         let b = try drv.settled()
         if still(i, b, r) { break }
@@ -1537,6 +1538,7 @@ func sweep(_ folder: String) throws {
         if exporting && (count >= opt.limit || Date().timeIntervalSince(startTime) > opt.minutes * 60) { stopped = true; return }
         let known = base.first { ($0.value["kind"] as? String) == "папка" && faceDistance($0.key, row.key) <= 5 && distance(plain($0.key), plain(row.key)) <= 2 }
         if let o = opt.only, exporting, known == nil, !squash(row.name).contains(squash(o)) { handled.insert(row.key); continue }
+        if let f = lookFolder, known?.key != f { handled.insert(row.key); continue }
         if looking, known == nil, let k = pending().first {
             let a = plain(row.key), b = plain(k)
             if faceDistance(k, row.key) > 5 || !(a.hasPrefix(b) || b.hasPrefix(a)) { handled.insert(row.key); continue }
@@ -1558,6 +1560,7 @@ func sweep(_ folder: String) throws {
             let title = known?.value["name"] as? String ?? row.name
             setFolder(title, row.key, whole)
             if known == nil { add(row.key, title, ["kind": "папка"]); saveBase(); log("Папка «\(title)», захожу внутрь") }
+            if lookFolder != nil { try lookList(title); looked = true; stopped = true; return }
             try sweep(title)
             try leaveFolder(geo)
             handled.insert(row.key)
@@ -1573,7 +1576,7 @@ func sweep(_ folder: String) throws {
                 else { log("  \(base.count). \(name)\(members > 0 ? ", группа, \(members) участников" : "")") }
             }
             if !exporting || progress[id.key] != nil { handled.insert(row.key); continue }
-            if looking { try look(name); stopped = true; return }
+            if looking { try look(name); looked = true; stopped = true; return }
             try export(row, id.key, name, screen, i)
         }
     }
@@ -1596,13 +1599,14 @@ if looking {
     if opt.lookList { ok = (try? leaveFolder(geo)) != nil && (try? lookList()) != nil }
     else {
         let all = ordered(), n = opt.look ?? 0
-        guard n >= 1, n <= all.count, all[n - 1].value["foot"] is String else { die("чат с номером \(n) открыть нельзя: его нет в base.csv или это папка") }
-        let target = all[n - 1].key
+        guard n >= 1, n <= all.count, all[n - 1].value["closed"] == nil else { die("чат с номером \(n) открыть нельзя: его нет в base.csv или он не открывается в WeChat") }
+        let target = all[n - 1].key, folder = all[n - 1].value["kind"] as? String == "папка"
+        if folder { lookFolder = target }
         // остальные чаты считаем снятыми, тогда обход откроет только нужный; на диск это не пишется
         for e in all where e.key != target && progress[e.key] == nil { progress[e.key] = [:] }
         progress[target] = nil
-        opt.only = nil; opt.limit = .max; exporting = true; lap = 2
-        _ = pass(); ok = stopped
+        opt.only = nil; opt.limit = .max; exporting = true; lap = folder ? 1 : 2
+        _ = pass(); ok = looked
         try? leaveFolder(geo)
     }
     try? fm.removeItem(atPath: tmpDir)
