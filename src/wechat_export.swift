@@ -1195,7 +1195,7 @@ func exportChat(_ row: Row, _ dir: String, channel: Bool = false) throws -> Chat
 var progress = (readJSON(progressPath) as? [String: [String: Any]]) ?? [:]
 if opt.redo { progress = progress.filter { v in opt.only.map { !squash(v.value["name"] as? String ?? "").contains(squash($0)) } ?? false } }
 let looking = opt.look != nil || opt.lookList
-var lookFolder: String?, looked = false
+var lookFolder: String?, lookOK = false
 var exporting = false, lap = 0, skipped = false, walked = true
 var handled = Set<String>(), problems: [String] = [], count = 0, stopped = false
 
@@ -1560,7 +1560,7 @@ func sweep(_ folder: String) throws {
             let title = known?.value["name"] as? String ?? row.name
             setFolder(title, row.key, whole)
             if known == nil { add(row.key, title, ["kind": "папка"]); saveBase(); log("Папка «\(title)», захожу внутрь") }
-            if lookFolder != nil { try lookList(title); looked = true; stopped = true; return }
+            if lookFolder != nil { try lookList(title); lookOK = true; stopped = true; return }
             try sweep(title)
             try leaveFolder(geo)
             handled.insert(row.key)
@@ -1576,7 +1576,7 @@ func sweep(_ folder: String) throws {
                 else { log("  \(base.count). \(name)\(members > 0 ? ", группа, \(members) участников" : "")") }
             }
             if !exporting || progress[id.key] != nil { handled.insert(row.key); continue }
-            if looking { try look(name); looked = true; stopped = true; return }
+            if looking { try look(name); lookOK = true; stopped = true; return }
             try export(row, id.key, name, screen, i)
         }
     }
@@ -1606,7 +1606,7 @@ if looking {
         for e in all where e.key != target && progress[e.key] == nil { progress[e.key] = [:] }
         progress[target] = nil
         opt.only = nil; opt.limit = .max; exporting = true; lap = folder ? 1 : 2
-        _ = pass(); ok = looked
+        _ = pass(); ok = lookOK
         try? leaveFolder(geo)
     }
     try? fm.removeItem(atPath: tmpDir)
