@@ -1,0 +1,1469 @@
+// Выгрузка собственной переписки WeChat с экрана Мака: текст, фото, видео, файлы, аватарки.
+//
+// Как работает: снимает только окно WeChat, листает чаты вверх до самого начала, склеивает снимки
+// по точному совпадению строк (поэтому видно, если где-то образовался пропуск) и распознаёт текст
+// встроенным в macOS распознаванием. В сеть не ходит, базу WeChat не открывает и не расшифровывает,
+// ничего не пишет собеседникам и ничего не удаляет.
+//
+// Сборка и запуск: ./run.command  (или swiftc -O wechat_export.swift -o wechat_export && ./wechat_export)
+// Ключи: --check, --only "имя", --limit N, --mode auto|background|foreground, --minutes N,
+//        --out папка, --no-photos, --no-files, --no-copy, --redo, --census (только перепись чатов)
+//
+// Порядок: 1) перепись: открывает каждый чат, определяет, личный это чат, группа, канал или служебный, и
+// собирает базу base.csv; 2) выгрузка каждого чата из базы; 3) сверка: повторные проходы, пока в базе есть неснятые.
+
+import AppKit
+import ApplicationServices
+import Vision
+
+setvbuf(stdout, nil, _IOLBF, 0)
+
+// MARK: - Параметры
+
+struct Options {
+    var out = NSHomeDirectory() + "/wechat-export-full"
+    var mode = "auto", only: String?, limit = Int.max, minutes = Double.infinity
+    var photos = true, files = true, exact = true, redo = false, check = false, census = false
+}
+var opt = Options()
+do {
+    var a = Array(CommandLine.arguments.dropFirst())
+    func value(_ k: String) -> String {
+        guard !a.isEmpty else { print("После \(k) нужно значение"); exit(2) }
+        return a.removeFirst()
+    }
+    while !a.isEmpty {
+        let k = a.removeFirst()
+        switch k {
+        case "--out": opt.out = (value(k) as NSString).expandingTildeInPath
+        case "--mode": opt.mode = value(k)
+        case "--only": opt.only = value(k)
+        case "--limit": opt.limit = Int(value(k)) ?? .max
+        case "--minutes": opt.minutes = Double(value(k)) ?? .infinity
+        case "--no-photos": opt.photos = false
+        case "--no-files": opt.files = false
+        case "--no-copy": opt.exact = false
+        case "--redo": opt.redo = true
+        case "--check": opt.check = true
+        case "--census": opt.census = true
+        default: print("Неизвестный ключ \(k)"); exit(2)
+        }
+    }
+}
+let startTime = Date()
+let fm = FileManager.default
+let tmpDir = NSTemporaryDirectory() + "wechat-export-\(getpid())"
+try! fm.createDirectory(atPath: opt.out, withIntermediateDirectories: true)
+try! fm.createDirectory(atPath: tmpDir, withIntermediateDirectories: true)
+
+let logPath = opt.out + "/log.txt"
+if !fm.fileExists(atPath: logPath) { fm.createFile(atPath: logPath, contents: nil) }
+let logHandle = FileHandle(forWritingAtPath: logPath)!
+logHandle.seekToEndOfFile()
+func log(_ s: String) {
+    let f = DateFormatter(); f.dateFormat = "HH:mm:ss"
+    let l = "\(f.string(from: Date())) \(s)"
+    print(l); logHandle.write((l + "\n").data(using: .utf8)!)
+}
+func pause(_ s: Double) { usleep(UInt32(s * 1_000_000)) }
+func die(_ s: String) -> Never { log("СТОП: " + s); exit(1) }
+
+// MARK: - Картинка
+
+struct RGB { var r: Int, g: Int, b: Int
+    func far(_ o: RGB, _ t: Int = 14) -> Bool { abs(r - o.r) > t || abs(g - o.g) > t || abs(b - o.b) > t }
+}
+
+final class Img {
+    let w: Int, h: Int, cg: CGImage
+    private let d: UnsafeMutablePointer<UInt8>
+    init?(_ image: CGImage) {
+        w = image.width; h = image.height; cg = image
+        d = .allocate(capacity: w * h * 4)
+        guard let c = CGContext(data: d, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { d.deallocate(); return nil }
+        c.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+    }
+    deinit { d.deallocate() }
+    @inline(__always) func at(_ x: Int, _ y: Int) -> RGB {
+        let p = d + (min(max(y, 0), h - 1) * w + min(max(x, 0), w - 1)) * 4
+        return RGB(r: Int(p[0]), g: Int(p[1]), b: Int(p[2]))
+    }
+    @inline(__always) func lum(_ x: Int, _ y: Int) -> Int { let p = d + (min(max(y, 0), h - 1) * w + min(max(x, 0), w - 1)) * 4; return (Int(p[0]) * 3 + Int(p[1]) * 6 + Int(p[2])) / 10 }
+    func crop(_ r: CGRect) -> CGImage? { cg.cropping(to: r.integral.intersection(CGRect(x: 0, y: 0, width: w, height: h))) }
+}
+
+func savePNG(_ i: CGImage, _ path: String) {
+    try? NSBitmapImageRep(cgImage: i).representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
+}
+func saveJPG(_ i: CGImage, _ path: String) {
+    try? NSBitmapImageRep(cgImage: i).representation(using: .jpeg, properties: [.compressionFactor: 0.85])?.write(to: URL(fileURLWithPath: path))
+}
+
+// MARK: - Окно WeChat
+
+struct Win { let id: CGWindowID, frame: CGRect }
+
+func windows(_ pid: pid_t) -> [Win] {
+    return autoreleasepool { () -> [Win] in
+    let l = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+    return l.compactMap {
+        guard ($0[kCGWindowOwnerPID as String] as? pid_t) == pid, let id = $0[kCGWindowNumber as String] as? CGWindowID,
+              let b = $0[kCGWindowBounds as String] as? NSDictionary, let r = CGRect(dictionaryRepresentation: b as CFDictionary),
+              ($0[kCGWindowAlpha as String] as? Double ?? 1) > 0.1 else { return nil }
+        return Win(id: id, frame: r)
+    }
+    }
+}
+
+/// Системные функции, которых нет в открытых заголовках новых SDK. Если их нет и в системе, работаем без них.
+func system<T>(_ name: String, _ type: T.Type) -> T? {
+    guard let p = dlsym(UnsafeMutableRawPointer(bitPattern: -2), name) else { return nil }
+    return unsafeBitCast(p, to: type)
+}
+let fastCapture = system("CGWindowListCreateImage", (@convention(c) (CGRect, UInt32, UInt32, UInt32) -> Unmanaged<CGImage>?).self)
+let setWindowPoint = system("CGEventSetWindowLocation", (@convention(c) (CGEvent, CGPoint) -> Void).self)
+
+#if TEST_RETINA
+/// Только для проверки: облачный Мак без Retina, поэтому снимок увеличивается вдвое.
+func finish(_ i: CGImage) -> Img? {
+    let c = CGContext(data: nil, width: i.width * 2, height: i.height * 2, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+    c.interpolationQuality = .high; c.draw(i, in: CGRect(x: 0, y: 0, width: i.width * 2, height: i.height * 2))
+    return Img(c.makeImage()!)
+}
+#else
+func finish(_ i: CGImage) -> Img? { Img(i) }
+#endif
+
+func capture(_ id: CGWindowID) -> Img? {
+    if let i = fastCapture?(.null, 1 << 3, id, 1 | 1 << 3)?.takeRetainedValue(), i.width > 50 { return finish(i) }
+    let p = tmpDir + "/w.png"
+    try? fm.removeItem(atPath: p)
+    let t = Process()
+    t.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+    t.arguments = ["-x", "-o", "-l\(id)", p]
+    t.standardError = FileHandle.nullDevice
+    guard (try? t.run()) != nil else { return nil }
+    t.waitUntilExit()
+    guard let s = CGImageSourceCreateWithURL(URL(fileURLWithPath: p) as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
+          let i = CGImageSourceCreateImageAtIndex(s, 0, nil) else { return nil }
+    return finish(i)
+}
+
+func screenLocked() -> Bool {
+    (CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool ?? false
+}
+
+enum Trouble: Error { case disturbed(String) }
+
+// MARK: - Управление окном
+
+final class Driver {
+    let pid: pid_t
+    var win: Win, scale: CGFloat = 1, background: Bool
+    private var lastCursor: CGPoint?
+    init(pid: pid_t, win: Win, background: Bool) { self.pid = pid; self.win = win; self.background = background }
+
+    /// Снимок окна; ждёт, если экран заблокирован.
+    func shot() throws -> Img {
+        for n in 0..<720 {
+            if !screenLocked() {
+                if let w = windows(pid).first(where: { $0.id == win.id }) {
+                    if abs(w.frame.width - win.frame.width) > 1 || abs(w.frame.height - win.frame.height) > 1 { win = w; throw Trouble.disturbed("изменился размер окна WeChat") }
+                    win = w
+                    if let i = autoreleasepool(invoking: { capture(win.id) }) { scale = CGFloat(i.w) / win.frame.width; enlarge = scale < 1.5; return i }
+                } else if n == 4 { throw Trouble.disturbed("окно WeChat закрыто или свёрнуто") }
+            }
+            if n == 0 { log("Окно WeChat сейчас не снять (экран заблокирован или окно свёрнуто), жду") }
+            pause(5)
+        }
+        die("окно WeChat недоступно больше часа. Запусти ещё раз, продолжу с того же места")
+    }
+
+    /// Снимок, когда прокрутка и подгрузка успокоились.
+    func settled(_ r: CGRect? = nil) throws -> Img {
+        var a = try shot()
+        for _ in 0..<8 {
+            pause(0.12)
+            let b = try shot()
+            if still(a, b, r ?? CGRect(x: 0, y: 0, width: b.w, height: b.h)) { return b }
+            a = b
+        }
+        return a
+    }
+
+    private func global(_ px: CGPoint) -> CGPoint { CGPoint(x: win.frame.minX + px.x / scale, y: win.frame.minY + px.y / scale) }
+
+    /// На переднем плане ждём, пока человек отпустит мышь, и возвращаем WeChat вперёд.
+    private func takeMouse(_ p: CGPoint) {
+        if let l = lastCursor, let now = CGEvent(source: nil)?.location, hypot(now.x - l.x, now.y - l.y) > 25 {
+            log("Мышь занята человеком, жду 20 секунд тишины")
+            var q = now, quiet = Date()
+            while Date().timeIntervalSince(quiet) < 20 {
+                pause(0.5)
+                if let c = CGEvent(source: nil)?.location, hypot(c.x - q.x, c.y - q.y) > 2 { q = c; quiet = Date() }
+            }
+        }
+        RunLoop.current.run(mode: .default, before: Date())
+        var f: CFTypeRef?, front: pid_t = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+        if AXUIElementCopyAttributeValue(AXUIElementCreateSystemWide(), kAXFocusedApplicationAttribute as CFString, &f) == .success, let e = f { AXUIElementGetPid(e as! AXUIElement, &front) }
+        if front != pid {
+            NSRunningApplication(processIdentifier: pid)?.activate(options: [.activateIgnoringOtherApps]); pause(0.4)
+        }
+        CGWarpMouseCursorPosition(p); lastCursor = p; pause(0.03)
+    }
+
+    private func send(_ e: CGEvent?, _ to: Win? = nil) {
+        guard let e = e else { return }
+        if background {
+            // привязываем событие к окну WeChat, чтобы оно дошло, даже если сверху другое окно
+            let t = to ?? win
+            for f in [51, 91, 92] { if let k = CGEventField(rawValue: UInt32(f)) { e.setIntegerValueField(k, value: Int64(t.id)) } }
+            setWindowPoint?(e, CGPoint(x: e.location.x - t.frame.minX, y: e.location.y - t.frame.minY))
+            e.postToPid(pid)
+        } else { e.post(tap: .cghidEventTap) }
+    }
+
+    /// dy > 0 — к старым сообщениям. Величина в точках экрана.
+    func scroll(_ px: CGPoint, _ dy: CGFloat) {
+        let p = global(px)
+        if !background { takeMouse(p) }
+        var left = abs(dy)
+        while left > 0 {
+            let s = min(left, 60); left -= s
+            let e = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: Int32(dy > 0 ? s : -s), wheel2: 0, wheel3: 0)
+            e?.location = p; send(e); pause(0.006)
+        }
+        pause(0.06)
+    }
+
+    func click(_ px: CGPoint, right: Bool = false) { press(global(px), win, right: right); pause(0.15) }
+
+    /// Нажатие в точке экрана; окно указывается, чтобы в фоне событие дошло именно до него.
+    func press(_ p: CGPoint, _ w: Win, right: Bool = false) {
+        if background {
+            let local = NSPoint(x: p.x - w.frame.minX, y: w.frame.height - (p.y - w.frame.minY))
+            for t in right ? [NSEvent.EventType.rightMouseDown, .rightMouseUp] : [.leftMouseDown, .leftMouseUp] {
+                let down = t == .leftMouseDown || t == .rightMouseDown
+                let e = NSEvent.mouseEvent(with: t, location: local, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                           windowNumber: Int(w.id), context: nil, eventNumber: 0, clickCount: 1, pressure: down ? 1 : 0)?.cgEvent
+                e?.location = p; send(e, w); pause(0.04)
+            }
+        } else {
+            takeMouse(p)
+            for t in right ? [CGEventType.rightMouseDown, .rightMouseUp] : [.leftMouseDown, .leftMouseUp] {
+                CGEvent(mouseEventSource: nil, mouseType: t, mouseCursorPosition: p, mouseButton: right ? .right : .left)?.post(tap: .cghidEventTap); pause(0.05)
+            }
+        }
+    }
+
+    func key(_ code: CGKeyCode, command: Bool = false) {
+        for down in [true, false] {
+            let e = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down)
+            e?.flags = command ? .maskCommand : []
+            e?.postToPid(pid); pause(0.03)
+        }
+    }
+}
+
+// MARK: - Сравнение и склейка кадров
+
+func sameFraction(_ a: Img, _ b: Img, _ r: CGRect) -> Double {
+    guard a.w == b.w, a.h == b.h else { return 0 }
+    var same = 0, all = 0
+    for y in stride(from: Int(r.minY), to: Int(r.maxY), by: 3) {
+        var ok = true
+        for x in stride(from: Int(r.minX), to: Int(r.maxX), by: 5) where abs(a.lum(x, y) - b.lum(x, y)) > 10 { ok = false; break }
+        same += ok ? 1 : 0; all += 1
+    }
+    return all == 0 ? 0 : Double(same) / Double(all)
+}
+
+/// Содержимое не сдвинулось: сравниваем только непустые строки, движущаяся картинка в чате не мешает.
+func still(_ a: Img, _ b: Img, _ r: CGRect) -> Bool {
+    guard a.w == b.w, a.h == b.h else { return false }
+    let x = Rows(a, r), y = Rows(b, r)
+    var hit = 0, all = 0
+    for i in 0..<x.n where x.busy[i] || y.busy[i] {
+        all += 1; var bad = 0
+        for k in 0..<Rows.bins where abs(x.v[i * Rows.bins + k] - y.v[i * Rows.bins + k]) > 10 { bad += 1 }
+        if bad <= 6 { hit += 1 }
+    }
+    return all < 12 || hit * 10 >= all * 6
+}
+
+/// Отпечаток каждой строки области переписки.
+struct Rows {
+    static let bins = 32
+    let n: Int; var v: [Int16]; var busy: [Bool]
+    init(_ i: Img, _ r: CGRect) {
+        n = Int(r.height); v = [Int16](repeating: 0, count: n * Rows.bins); busy = [Bool](repeating: false, count: n)
+        let bw = Int(r.width) / Rows.bins, x0 = Int(r.minX), y0 = Int(r.minY)
+        for y in 0..<n {
+            var lo = 999, hi = 0
+            for b in 0..<Rows.bins {
+                var s = 0, c = 0
+                for x in stride(from: x0 + b * bw, to: x0 + (b + 1) * bw, by: 2) { let l = i.lum(x, y0 + y); s += l; c += 1; lo = min(lo, l); hi = max(hi, l) }
+                v[y * Rows.bins + b] = Int16(s * 4 / max(c, 1))
+            }
+            busy[y] = hi - lo > 12
+        }
+    }
+}
+
+/// На сколько пикселей содержимое съехало вниз между кадрами. nil — общего куска нет.
+func shift(_ old: Rows, _ new: Rows, expect: Int) -> (d: Int, score: Double)? {
+    let n = old.n, minOverlap = n / 8
+    var cand: [(Int, Double)] = []
+    old.v.withUnsafeBufferPointer { o in new.v.withUnsafeBufferPointer { w in
+        for d in 0..<(n - minOverlap) {
+            var hit = 0, all = 0, y = 0
+            while y < n - d {
+                if old.busy[y] || new.busy[y + d] {
+                    all += 1
+                    var bad = 0
+                    let a = y * Rows.bins, b = (y + d) * Rows.bins
+                    for k in 0..<Rows.bins where abs(o[a + k] - w[b + k]) > 10 { bad += 1 }
+                    if bad <= 6 { hit += 1 }
+                }
+                y += 2
+            }
+            if all >= 12 { cand.append((d, Double(hit) / Double(all))) }
+        }
+    } }
+    guard let best = cand.max(by: { $0.1 < $1.1 }), best.1 >= 0.6 else { return nil }
+    let c = cand.filter { $0.1 >= best.1 - 0.02 }.min { abs($0.0 - expect) < abs($1.0 - expect) }!
+    return (c.0, c.1)
+}
+
+// MARK: - Распознавание
+
+struct Line { var text: String, box: CGRect, conf: Float }   // box в пикселях, начало сверху слева
+
+func ocrPass(_ img: CGImage, _ langs: [String]) -> [Line] { autoreleasepool { ocrRaw(img, langs) } }
+func ocrRaw(_ img: CGImage, _ langs: [String]) -> [Line] {
+    let r = VNRecognizeTextRequest()
+    r.recognitionLevel = .accurate; r.recognitionLanguages = langs; r.usesLanguageCorrection = false
+    try? VNImageRequestHandler(cgImage: img, options: [:]).perform([r])
+    let w = CGFloat(img.width), h = CGFloat(img.height)
+    return (r.results ?? []).compactMap { (o: VNRecognizedTextObservation) -> Line? in
+        guard let c = o.topCandidates(1).first else { return nil }
+        let b = o.boundingBox
+        return Line(text: c.string, box: CGRect(x: b.minX * w, y: (1 - b.maxY) * h, width: b.width * w, height: b.height * h), conf: c.confidence)
+    }
+}
+func cyr(_ s: String) -> Int { s.unicodeScalars.filter { (0x400...0x4ff).contains($0.value) }.count }
+func han(_ s: String) -> Int { s.unicodeScalars.filter { (0x3400...0x9fff).contains($0.value) }.count }
+
+/// На экране без Retina мелкий текст читается плохо, поэтому увеличиваем.
+var enlarge = false
+func ocr(_ img: CGImage) -> [Line] {
+    guard enlarge, let c = CGContext(data: nil, width: img.width * 2, height: img.height * 2, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return ocrBoth(img) }
+    c.interpolationQuality = .high
+    c.draw(img, in: CGRect(x: 0, y: 0, width: img.width * 2, height: img.height * 2))
+    guard let big = c.makeImage() else { return ocrBoth(img) }
+    return ocrBoth(big).map { Line(text: $0.text, box: CGRect(x: $0.box.minX / 2, y: $0.box.minY / 2, width: $0.box.width / 2, height: $0.box.height / 2), conf: $0.conf) }
+}
+
+/// Китайский и русский распознаются отдельными проходами, для каждой строки берётся подходящий.
+func ocrBoth(_ img: CGImage) -> [Line] {
+    var zh = ocrPass(img, ["zh-Hans", "en-US"])
+    var extra: [Line] = []
+    for r in ocrPass(img, ["ru-RU", "en-US"]) {
+        let hit = zh.indices.filter { let i = zh[$0].box.intersection(r.box); return !i.isNull && i.height > 0.5 * min(r.box.height, zh[$0].box.height) && i.width > 0.3 * min(r.box.width, zh[$0].box.width) }
+        if hit.isEmpty { extra.append(r); continue }
+        if hit.contains(where: { han(zh[$0].text) > 0 }) { continue }
+        if cyr(r.text) >= 2 || (hit.count == 1 && r.conf > zh[hit[0]].conf + 0.2) {
+            zh[hit[0]] = r
+            for k in hit.dropFirst().reversed() { zh.remove(at: k) }
+        }
+    }
+    return zh + extra
+}
+func squash(_ s: String) -> String { s.lowercased().filter { $0.isLetter || $0.isNumber } }
+
+func distance(_ a: String, _ b: String) -> Int {
+    let a = Array(a.lowercased()), b = Array(b.lowercased())
+    if abs(a.count - b.count) > 3 || min(a.count, b.count) < 3 { return a == b ? 0 : 99 }
+    var d = Array(0...b.count)
+    for i in 0..<a.count { var p = d[0]; d[0] = i + 1; for j in 0..<b.count { let t = d[j + 1]; d[j + 1] = min(t + 1, d[j] + 1, p + (a[i] == b[j] ? 0 : 1)); p = t } }
+    return d[b.count]
+}
+
+// MARK: - Разметка окна
+
+struct Geometry { var listL: CGFloat, listR: CGFloat, pane: CGRect }   // в пикселях снимка
+
+func mode(_ i: Img, _ r: CGRect) -> RGB {
+    var n: [Int: Int] = [:]
+    for y in stride(from: Int(r.minY), to: Int(r.maxY), by: 5) { for x in stride(from: Int(r.minX), to: Int(r.maxX), by: 5) {
+        let c = i.at(x, y); n[c.r << 16 | c.g << 8 | c.b, default: 0] += 1
+    } }
+    let k = n.max { $0.value < $1.value }?.key ?? 0
+    return RGB(r: k >> 16, g: k >> 8 & 255, b: k & 255)
+}
+
+func verticalEdge(_ i: Img, _ from: Int, _ to: Int) -> Int? {
+    var best = (0, 0)
+    for x in max(from, 1)..<min(to, i.w - 1) {
+        var c = 0, y = 4
+        while y < i.h - 4 { if i.at(x, y).far(i.at(x - 1, y), 2) { c += 1 }; y += 4 }
+        if c > best.1 { best = (x, c) }
+    }
+    return best.1 > i.h / 4 / 2 ? best.0 : nil
+}
+func horizontalEdge(_ i: Img, _ x0: Int, _ x1: Int, _ ys: [Int]) -> Int? {
+    for y in ys where y > 1 && y < i.h - 1 {
+        var c = 0, n = 0, x = x0 + 6
+        while x < x1 - 6 { if i.at(x, y).far(i.at(x, y - 1), 2) { c += 1 }; n += 1; x += 4 }
+        if c > n * 8 / 10 { return y }
+    }
+    return nil
+}
+
+struct Row { var name: String, avatar: CGRect, center: CGPoint, key: String }
+
+/// Непрерывные участки true с заделкой мелких дыр.
+func runs(_ m: [Bool], gap: Int) -> [Range<Int>] {
+    var out: [Range<Int>] = [], s = -1, last = -1
+    for (i, b) in m.enumerated() where b {
+        if s < 0 { s = i } else if i - last > gap + 1 { out.append(s..<last + 1); s = i }
+        last = i
+    }
+    if s >= 0 { out.append(s..<last + 1) }
+    return out
+}
+
+func dhash(_ i: Img, _ r: CGRect) -> UInt64 {
+    var h: UInt64 = 0
+    func cell(_ cx: Int, _ cy: Int) -> Int {
+        var s = 0, n = 0
+        let w = r.width / 9, hh = r.height / 8
+        for y in stride(from: Int(r.minY + CGFloat(cy) * hh), to: Int(r.minY + CGFloat(cy + 1) * hh), by: 1) {
+            for x in stride(from: Int(r.minX + CGFloat(cx) * w), to: Int(r.minX + CGFloat(cx + 1) * w), by: 1) where x < i.w && y < i.h && y >= 0 { s += i.lum(x, y); n += 1 }
+        }
+        return s / max(n, 1)
+    }
+    for y in 0..<8 { for x in 0..<8 { h = h << 1 | (cell(x, y) > cell(x + 1, y) + 2 ? 1 : 0) } }
+    let c = i.at(Int(r.minX + r.width * 0.15), Int(r.minY + r.height * 0.15))
+    return h ^ (UInt64((c.r >> 5) << 6 | (c.g >> 5) << 3 | (c.b >> 5)) << 55)
+}
+
+/// Сетка средних цветов аватарки, 4x4 по три цвета.
+func face(_ i: Img, _ r: CGRect) -> String {
+    var o = ""
+    for cy in 0..<4 { for cx in 0..<4 {
+        var a = [0, 0, 0], n = 0
+        for y in stride(from: Int(r.minY) + cy * Int(r.height) / 4, to: Int(r.minY) + (cy + 1) * Int(r.height) / 4, by: 1) {
+            for x in stride(from: Int(r.minX) + cx * Int(r.width) / 4, to: Int(r.minX) + (cx + 1) * Int(r.width) / 4, by: 1) { let c = i.at(x, y); a[0] += c.r; a[1] += c.g; a[2] += c.b; n += 1 }
+        }
+        for v in a { o += String(format: "%02x", v / max(n, 1)) }
+    } }
+    return o
+}
+func bytes(_ h: String) -> [Int] { let c = Array(h); return stride(from: 0, to: c.count - 1, by: 2).map { Int(String(c[$0...$0 + 1]), radix: 16) ?? 0 } }
+/// Число для имени папки.
+func short(_ s: String) -> String { var h: UInt64 = 1469598103934665603; for b in s.utf8 { h = (h ^ UInt64(b)) &* 1099511628211 }; return String(String(h, radix: 16).suffix(6)) }
+
+func listRows(_ i: Img, _ g: Geometry, _ s: CGFloat) -> [Row] {
+    let x0 = Int(g.listL + 4 * s), x1 = Int(g.listL + 64 * s)
+    var mask = [Bool](repeating: false, count: i.h)
+    for y in 0..<i.h {
+        let bg = i.at(x0, y); var c = 0
+        for x in x0..<x1 where i.at(x, y).far(bg) { c += 1 }
+        mask[y] = c > Int(18 * s)
+    }
+    let hits = runs(mask, gap: Int(4 * s)).filter { CGFloat($0.count) > 28 * s && CGFloat($0.count) < 60 * s }
+    guard let size = hits.map({ $0.count }).sorted().dropFirst(hits.count / 2).first else { return [] }
+    let tops = hits.filter { abs($0.count - size) <= Int(4 * s) }.map { $0.lowerBound }
+    let steps = zip(tops.dropFirst(), tops).map { $0 - $1 }.sorted()
+    let pitch = steps.isEmpty ? 0 : steps[steps.count / 4]
+    var all = tops
+    if pitch > size { for t in tops { for k in [t - pitch, t + pitch] where k > Int(44 * s) && k + size < i.h && !all.contains(where: { abs($0 - k) < size / 2 }) { all.append(k) } } }
+    // столбцы аватарки
+    var cols = [Int](repeating: 0, count: x1 - x0)
+    for t in tops { let y = t + size / 2, bg = i.at(x0, y); for x in x0..<x1 where i.at(x, y).far(bg) { cols[x - x0] += 1 } }
+    let ax = runs(cols.map { $0 * 2 > tops.count }, gap: Int(6 * s)).max { $0.count < $1.count } ?? 0..<size
+    let left = x0 + ax.lowerBound
+    guard let strip = i.crop(CGRect(x: CGFloat(left + size), y: 0, width: g.listR - CGFloat(left + size), height: CGFloat(i.h))) else { return [] }
+    let lines = ocr(strip)
+    return all.sorted().compactMap { t in
+        let mid = CGFloat(t) + CGFloat(size) / 2
+        let near = lines.filter { $0.box.midY > CGFloat(t) - 6 * s && $0.box.midY < mid + 2 * s && $0.box.minX < CGFloat(strip.width) * 0.6 }
+        guard let y = near.map({ $0.box.midY }).min() else { return nil }
+        let name = near.filter { abs($0.box.midY - y) < 7 * s }.sorted { $0.box.minX < $1.box.minX }.map { $0.text }.joined(separator: " ")
+        guard !squash(name).isEmpty || !name.isEmpty else { return nil }
+        let a = CGRect(x: left, y: t, width: size, height: size)
+        return Row(name: name, avatar: a, center: CGPoint(x: (g.listL + g.listR) / 2, y: mid), key: squash(name) + "#" + face(i, a.insetBy(dx: 3 * s, dy: 3 * s)))
+    }
+}
+
+// MARK: - Запуск: права, окно, режим
+
+if !CGPreflightScreenCaptureAccess() {
+    CGRequestScreenCaptureAccess()
+    die("нужно право «Запись экрана»: Системные настройки → Конфиденциальность и безопасность → Запись экрана → включи Терминал, перезапусти Терминал и запусти снова")
+}
+if !AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary) {
+    die("нужно право «Универсальный доступ»: Системные настройки → Конфиденциальность и безопасность → Универсальный доступ → включи Терминал и запусти снова")
+}
+guard let wx = NSWorkspace.shared.runningApplications.first(where: {
+    $0.bundleIdentifier == "com.tencent.xinWeChat" || ["wechat", "weixin", "微信"].contains(($0.localizedName ?? "").lowercased())
+}) else { die("WeChat не запущен. Открой его, войди в аккаунт и запусти снова") }
+guard let mainWin = windows(wx.processIdentifier).filter({ $0.frame.width > 500 && $0.frame.height > 400 })
+    .max(by: { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height })
+else { die("не вижу главное окно WeChat. Разверни его на текущем рабочем столе и запусти снова") }
+let awake = Process()
+awake.executableURL = URL(fileURLWithPath: "/usr/bin/caffeinate"); awake.arguments = ["-dimsu", "-w", "\(getpid())"]
+try? awake.run()
+
+let drv = Driver(pid: wx.processIdentifier, win: mainWin, background: opt.mode != "foreground")
+
+/// Находит границы списка и переписки: листаем переписку и смотрим, что сдвинулось.
+func calibrate() throws -> Geometry? {
+    let a = try drv.settled(), s = drv.scale
+    let W = CGFloat(a.w), H = CGFloat(a.h)
+    guard let r = verticalEdge(a, Int(170 * s), Int(min(460 * s, W * 0.6))) else { log("Не нашёл границу между списком чатов и перепиской"); return nil }
+    let l = verticalEdge(a, Int(40 * s), Int(110 * s)) ?? Int(60 * s)
+    let probe = CGPoint(x: (CGFloat(r) + W) / 2, y: H * 0.45)
+    var changed = [Bool](repeating: false, count: a.h), prev = a, moved = false
+    for d in [CGFloat(150), 150, -400] {
+        drv.scroll(probe, d * 1); pause(0.3)
+        let b = try drv.settled()
+        for y in 0..<a.h {
+            var c = 0
+            for x in stride(from: r + 4, to: a.w - 4, by: 4) where abs(prev.lum(x, y) - b.lum(x, y)) > 10 { c += 1 }
+            if c > 4 { changed[y] = true }
+        }
+        prev = b
+    }
+    let area = runs(changed, gap: Int(60 * s)).max { $0.count < $1.count }
+    if let m = area, CGFloat(m.count) > H * 0.3 { moved = true }
+    guard moved, let m = area else { return nil }
+    let top = horizontalEdge(prev, r, a.w, Array(stride(from: m.lowerBound + 2, to: max(m.lowerBound - Int(70 * s), 1), by: -1))) ?? m.lowerBound
+    let bottom = horizontalEdge(prev, r, a.w, Array(m.upperBound - 2..<min(m.upperBound + Int(70 * s), a.h - 1))) ?? (CGFloat(m.upperBound) > H - 70 * s ? a.h - Int(12 * s) : m.upperBound)
+    return Geometry(listL: CGFloat(l), listR: CGFloat(r), pane: CGRect(x: r + 1, y: top + 1, width: a.w - r - 1, height: bottom - top - 2))
+}
+
+func header(_ i: Img, _ g: Geometry) -> CGRect { CGRect(x: g.listR + 2, y: 0, width: (CGFloat(i.w) - g.listR) * 0.75, height: g.pane.minY - 2) }
+
+func prepare() throws -> Geometry? {
+    if let g = try calibrate() { return g }
+    // открытый чат слишком короткий: пробуем открыть другие
+    let a = try drv.shot(), s = drv.scale
+    guard let r = verticalEdge(a, Int(170 * s), Int(min(460 * s, CGFloat(a.w) * 0.6))) else { return nil }
+    let l = verticalEdge(a, Int(40 * s), Int(110 * s)) ?? Int(60 * s)
+    let g = Geometry(listL: CGFloat(l), listR: CGFloat(r), pane: .zero)
+    for row in listRows(a, g, s).prefix(10) { drv.click(row.center); pause(0.8); if let g = try calibrate() { return g } }
+    return nil
+}
+
+var geo: Geometry
+do {
+    savePNG(try drv.shot().cg, opt.out + "/window.png")
+    var g = try prepare()
+    if g == nil && opt.mode == "auto" {
+        log("В фоне WeChat не слушается, перехожу на передний план. Через 10 секунд займу мышь, руками её пока не трогай")
+        pause(10); drv.background = false; g = try prepare()
+    }
+    guard let ok = g else { die("окно WeChat не прокручивается или его вид не распознан. Снимок окна: \(opt.out)/window.png") }
+    geo = ok
+} catch { die("\(error)") }
+guard let first = try? drv.shot() else { die("окно WeChat пропало") }
+savePNG(first.cg, opt.out + "/window.png")
+log("Окно \(Int(drv.win.frame.width))x\(Int(drv.win.frame.height)), масштаб \(drv.scale), режим: \(drv.background ? "в фоне, мышь свободна" : "на переднем плане, мышь занята")")
+if opt.check {
+    log("Чаты на экране: " + listRows(first, geo, drv.scale).map { $0.name }.joined(separator: " | "))
+    log("Проверка прошла, можно запускать полностью"); exit(0)
+}
+
+// MARK: - Просмотр фото
+
+var copyWorks: Bool? = nil, copyTries = 0, viewerBroken = false
+let board = NSPasteboard.general
+
+func closeViewer(_ before: Set<CGWindowID>) -> Bool {
+    func extra() -> [Win] { windows(drv.pid).filter { !before.contains($0.id) } }
+    for n in 0..<4 {
+        let e = extra()
+        if e.isEmpty { return true }
+        if n % 2 == 0 {
+            var v: CFTypeRef?
+            AXUIElementCopyAttributeValue(AXUIElementCreateApplication(drv.pid), kAXWindowsAttribute as CFString, &v)
+            for w in (v as? [AXUIElement]) ?? [] {
+                var pv: CFTypeRef?, sv: CFTypeRef?, bv: CFTypeRef?
+                AXUIElementCopyAttributeValue(w, kAXPositionAttribute as CFString, &pv); AXUIElementCopyAttributeValue(w, kAXSizeAttribute as CFString, &sv)
+                var p = CGPoint.zero, z = CGSize.zero
+                if let pv = pv { AXValueGetValue(pv as! AXValue, .cgPoint, &p) }
+                if let sv = sv { AXValueGetValue(sv as! AXValue, .cgSize, &z) }
+                guard e.contains(where: { abs($0.frame.minX - p.x) < 3 && abs($0.frame.minY - p.y) < 3 && abs($0.frame.width - z.width) < 3 }) else { continue }
+                if AXUIElementCopyAttributeValue(w, kAXCloseButtonAttribute as CFString, &bv) == .success, let b = bv { AXUIElementPerformAction(b as! AXUIElement, kAXPressAction as CFString) }
+            }
+        } else { drv.key(53) }
+        for _ in 0..<8 { pause(0.1); if extra().isEmpty { return true } }
+    }
+    return false
+}
+
+/// Открывает фото, сохраняет оригинал через копирование либо снимок просмотрщика.
+func grabMedia(_ px: CGPoint, _ path: String) -> String? {
+    let before = Set(windows(drv.pid).map { $0.id })
+    drv.click(px)
+    var v: Win?
+    for _ in 0..<25 { pause(0.1); if let w = windows(drv.pid).first(where: { !before.contains($0.id) && $0.frame.width > 150 && $0.frame.height > 150 }) { v = w; break } }
+    guard let w = v else { return nil }
+    defer { if !closeViewer(before) { viewerBroken = true; log("Просмотр фото не закрылся, дальше фото беру со снимков переписки") } }
+    var last = capture(w.id)
+    for _ in 0..<12 { pause(0.15); let n = capture(w.id); if let a = last, let b = n, sameFraction(a, b, CGRect(x: 0, y: 0, width: b.w, height: b.h)) > 0.98 { break }; last = n }
+    if copyWorks != false {
+        let saved = (board.pasteboardItems ?? []).map { it -> NSPasteboardItem in
+            let c = NSPasteboardItem(); for t in it.types { if let d = it.data(forType: t) { c.setData(d, forType: t) } }; return c
+        }
+        let n = board.changeCount
+        drv.key(8, command: true)
+        for _ in 0..<10 where board.changeCount == n { pause(0.08) }
+        if board.changeCount != n {
+            var res: String?
+            if let u = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])?.first as? URL, fm.fileExists(atPath: u.path) {
+                res = path + "." + (u.pathExtension.isEmpty ? "bin" : u.pathExtension)
+                try? fm.removeItem(atPath: res!)
+                if (try? fm.copyItem(atPath: u.path, toPath: res!)) == nil { res = nil }
+            }
+            if res == nil, let i = NSImage(pasteboard: board), let t = i.tiffRepresentation, let rep = NSBitmapImageRep(data: t), let d = rep.representation(using: .png, properties: [:]) {
+                res = path + ".png"; try? d.write(to: URL(fileURLWithPath: res!))
+            }
+            board.clearContents(); if !saved.isEmpty { board.writeObjects(saved) }
+            if let r = res { copyWorks = true; return r }
+        }
+        copyTries += 1
+        if copyTries >= 3 && copyWorks == nil { copyWorks = false; log("Копирование из просмотрщика не работает, сохраняю фото снимком") }
+    }
+    guard let i = capture(w.id) else { return nil }
+    savePNG(i.cg, path + "-screen.png")
+    return path + "-screen.png"
+}
+
+// MARK: - Точный текст: правая кнопка, «Копировать»
+
+let copyWords: Set<String> = ["copy", "复制", "複製", "拷贝", "копировать", "скопировать"]
+var copyHits = 0, copyMisses = 0, exactOff = false
+let linkWords: Set<String> = ["copylink", "copylinkaddress", "复制链接", "複製連結", "拷贝链接", "копироватьссылку", "скопироватьссылку"]
+enum Clip { case text(String), file(String), link(String), absent }
+
+/// Место пункта «Копировать» в уже виденных меню, чтобы не распознавать одно и то же тысячи раз.
+struct MenuSpot { let w: Int, h: Int, box: CGRect, img: Img, link: Bool }
+var menuSpots: [MenuSpot] = []
+func knownSpot(_ i: Img) -> MenuSpot? {
+    menuSpots.first { m in
+        guard m.w == i.w, m.h == i.h else { return false }
+        var bad = 0, n = 0
+        for y in Int(m.box.minY)..<Int(m.box.maxY) { for x in Int(m.box.minX)..<Int(m.box.maxX) { n += 1; if abs(m.img.lum(x, y) - i.lum(x, y)) > 30 { bad += 1 } } }
+        return bad * 100 <= n
+    }
+}
+
+enum MenuPress { case pressed, link, absent, foreign }
+/// Системное меню отдаёт названия пунктов само, своё меню WeChat нет: тогда читаем его со снимка.
+func pressSystemMenu(_ m: Win) -> MenuPress {
+    let a = AXUIElementCreateApplication(drv.pid)
+    AXUIElementSetMessagingTimeout(a, 1)
+    var found = false, n = 0, link: AXUIElement?
+    for y in stride(from: m.frame.minY + 8, to: m.frame.maxY - 4, by: 10) {
+        n += 1
+        var e: AXUIElement?, role: CFTypeRef?, title: CFTypeRef?
+        if AXUIElementCopyElementAtPosition(a, Float(m.frame.midX), Float(y), &e) == .success, let e = e {
+            AXUIElementCopyAttributeValue(e, kAXRoleAttribute as CFString, &role)
+            if role as? String == "AXMenuItem" {
+                found = true
+                AXUIElementCopyAttributeValue(e, kAXTitleAttribute as CFString, &title)
+                if copyWords.contains(squash(title as? String ?? "")) { AXUIElementPerformAction(e, kAXPressAction as CFString); return .pressed }
+                if link == nil && linkWords.contains(squash(title as? String ?? "")) { link = e }
+            }
+        }
+        if n == 3 && !found { return .foreign }
+    }
+    if let l = link { AXUIElementPerformAction(l, kAXPressAction as CFString); return .link }
+    return found ? .absent : .foreign
+}
+
+/// Копирует одно сообщение штатным пунктом меню WeChat. Нажимает только на строку, которая целиком читается как «Копировать».
+func copyMessage(_ px: CGPoint) -> Clip? {
+    let missed = copyMisses
+    if let c = copyOnce(px) { return c }
+    // прошлое меню могло ещё закрываться: одна спокойная повторная попытка
+    if copyHits > 0 && !exactOff { pause(0.3); if let c = copyOnce(px) { copyMisses = missed; return c } }
+    copyMisses = min(copyMisses, missed + 1)
+    return nil
+}
+func copyOnce(_ px: CGPoint) -> Clip? {
+    let before = Set(windows(drv.pid).map { $0.id }), n = board.changeCount
+    func menus() -> [Win] { windows(drv.pid).filter { !before.contains($0.id) } }
+    func menuWindow() -> Win? { menus().max { $0.frame.height < $1.frame.height } }
+    let saved = (board.pasteboardItems ?? []).map { it -> NSPasteboardItem in
+        let c = NSPasteboardItem(); for t in it.types { if let d = it.data(forType: t) { c.setData(d, forType: t) } }; return c
+    }
+    drv.click(px, right: true)
+    var menu: Win?
+    for _ in 0..<20 { if let m = menuWindow(), m.frame.height > 20 { menu = m; break }; pause(0.04) }
+    guard menu != nil else { copyMisses += 1; return nil }
+    defer {
+        for k in 0..<30 where !menus().isEmpty { if k % 6 == 5 { drv.key(53) }; pause(0.04) }
+        pause(0.06)
+        if !menus().isEmpty { exactOff = true; log("Меню сообщения не закрывается, дальше беру текст распознаванием") }
+    }
+    pause(0.08)
+    guard let m = menuWindow() else { copyMisses += 1; return nil }
+    var isLink = false
+    switch pressSystemMenu(m) {
+    case .pressed: break
+    case .link: isLink = true
+    case .absent: drv.key(53); return .some(.absent)
+    case .foreign:
+        guard let i = capture(m.id) else { drv.key(53); copyMisses += 1; return nil }
+        let spot: MenuSpot
+        if let k = knownSpot(i) { spot = k } else {
+            let found = ocr(i.cg), plain = found.first { copyWords.contains(squash($0.text)) }
+            guard let b = plain ?? found.first(where: { linkWords.contains(squash($0.text)) }) else { drv.key(53); return .some(.absent) }
+            spot = MenuSpot(w: i.w, h: i.h, box: b.box.insetBy(dx: -3, dy: -3).integral, img: i, link: plain == nil)
+            if menuSpots.count < 12 { menuSpots.append(spot) }
+        }
+        isLink = spot.link
+        let k = CGFloat(i.w) / m.frame.width
+        drv.press(CGPoint(x: m.frame.minX + spot.box.midX / k, y: m.frame.minY + spot.box.midY / k), m)
+    }
+    for _ in 0..<25 where board.changeCount == n { pause(0.04) }
+    guard board.changeCount != n else { copyMisses += 1; return nil }
+    copyHits += 1
+    var res: Clip?
+    if let u = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])?.first as? URL { res = .file(u.path) }
+    else if let t = board.string(forType: .string), !t.isEmpty { res = isLink ? .link(t) : .text(t) }
+    board.clearContents(); if !saved.isEmpty { board.writeObjects(saved) }
+    return res
+}
+/// Скопированное действительно от этого сообщения: сверяем с тем, что видно на снимке.
+func alike(_ exact: String, _ seen: String) -> Bool {
+    let a = Array(squash(exact)), b = Array(squash(seen))
+    if a.isEmpty || b.isEmpty { return true }
+    if a.count < 4 || b.count < 4 { return abs(a.count - b.count) <= 2 }
+    let pairs = Set((0..<a.count - 1).map { String(a[$0...$0 + 1]) })
+    let hit = (0..<b.count - 1).filter { pairs.contains(String(b[$0...$0 + 1])) }.count
+    return hit * 10 >= (b.count - 1) * 4
+}
+/// Строка со снимка уже входит в скопированный текст.
+func covered(_ line: String, _ exact: String) -> Bool {
+    let l = squash(line)
+    return l.isEmpty || squash(exact).contains(l) || (l.count >= 4 && alike(exact, line))
+}
+
+// MARK: - Один чат
+
+struct Copied { var y: Int, h: Int, x: CGFloat, clip: Clip }
+
+struct Seen { var text: String, x: CGFloat, y: Int, w: CGFloat, h: CGFloat, fy: Int, frame: Int, conf: Float, plain: Bool }
+struct Face { var y: Int, me: Bool, file: String }
+struct Media { var y: Int, h: Int, x: CGFloat, file: String?, kind: String }
+struct ChatResult { var messages = 0, exact = 0, texts = 0, noCopy = 0, from = "", to = "", phone = false, links = 0, empty = 0, gaps = 0, photos = 0, photosFull = 0, frames = 0 }
+
+/// Столбец аватарок у левого (или правого) края переписки.
+func faceColumn(_ i: Img, _ p: CGRect, _ bg: RGB, _ s: CGFloat, _ floor: Int, right: Bool) -> Range<Int>? {
+    let n = Int(90 * s)
+    var col = [Bool](repeating: false, count: n)
+    for k in 0..<n {
+        let x = right ? Int(p.maxX) - 1 - k : Int(p.minX) + k
+        var c = 0
+        for y in stride(from: Int(p.minY), to: Int(p.minY) + floor, by: 3) where i.at(x, y).far(bg) { c += 1 }
+        col[k] = CGFloat(c * 3) > 14 * s
+    }
+    // полоса прокрутки у края тонкая, поэтому берём первый участок нужной ширины
+    return runs(col, gap: 1).first { CGFloat($0.count) > 26 * s && CGFloat($0.count) < 56 * s }
+}
+
+let moreWords: Set<String> = ["viewmoremessages", "viewmore", "loadmore", "loadmoremessages", "viewearliermessages", "查看更多消息", "查看更早的消息", "查看更早消息", "点击加载更多", "加载更多", "показатьеще", "показатьещё", "загрузитьещё"]
+/// В начале подгруженного куска иногда стоит надпись «Показать ещё», без нажатия история дальше не идёт.
+func pressMore(_ i: Img, _ p: CGRect, _ res: inout ChatResult) -> Bool {
+    guard let c = i.crop(CGRect(x: p.minX, y: p.minY, width: p.width, height: min(p.height, 150 * drv.scale))) else { return false }
+    for l in ocr(c) {
+        let t = squash(l.text)
+        if (t.contains("手机") && t.contains("查看")) || t.contains("onphone") || t.contains("onyourphone") { res.phone = true }
+        if moreWords.contains(t) && abs(l.box.midX - p.width / 2) < 40 * drv.scale { drv.click(CGPoint(x: p.minX + l.box.midX, y: p.minY + l.box.midY)); return true }
+    }
+    return false
+}
+
+func exportChat(_ row: Row, _ dir: String, channel: Bool = false) throws -> ChatResult {
+    let s = drv.scale, p = geo.pane, H = Int(p.height), center = CGPoint(x: p.midX, y: p.midY)
+    for d in ["pages", "photos", "avatars"] { try fm.createDirectory(atPath: dir + "/" + d, withIntermediateDirectories: true) }
+    // к самым новым
+    var img = try drv.settled(p)
+    for _ in 0..<400 {
+        drv.scroll(center, -CGFloat(H) * 3 / s)
+        let n = try drv.settled(p)
+        if still(img, n, p) { img = n; break }
+        img = n
+    }
+    let head = header(img, geo), headImg = img
+    // фон берём с левого края: там никогда нет ни пузырей, ни аватарок
+    let bg = mode(img, CGRect(x: p.minX + 2 * s, y: p.minY, width: 9 * s, height: p.height))
+    var res = ChatResult(), top = 0, frame = 0, anim = 0
+    var faces: [Face] = [], media: [Media] = [], known: [(UInt64, String)] = []
+    var texts: [Seen] = [], copied: [Copied] = [], tried: [(Int, CGFloat)] = []
+    let lock = NSLock(), queue = DispatchQueue(label: "ocr"), slots = DispatchSemaphore(value: 6), group = DispatchGroup()
+    var cols: (Range<Int>?, Range<Int>?) = (nil, nil)
+    var strips: [CGImage] = [], stripH = 0, page = 0
+
+    func flush() {
+        guard stripH > 0 else { return }
+        page += 1
+        if let c = CGContext(data: nil, width: Int(p.width), height: stripH, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) {
+            var y = 0
+            for i in strips { c.draw(i, in: CGRect(x: 0, y: y, width: i.width, height: i.height)); y += i.height }  // снизу вверх
+            if let o = c.makeImage() { saveJPG(o, dir + String(format: "/pages/tmp_%05d.jpg", page)) }
+        }
+        strips = []; stripH = 0
+    }
+
+    func process(_ i: Img, fresh: Int) {
+        // внизу плавает кнопка «новые сообщения»: всё, что там, уже видели выше, пока листали
+        let floor = fresh == H ? H : H - Int(64 * s)
+        frame += 1; res.frames = frame
+        if fresh > 0, let c = i.crop(CGRect(x: p.minX, y: p.minY, width: p.width, height: CGFloat(fresh))) { strips.append(c); stripH += c.height; if stripH > 5000 { flush() } }
+        // аватарки
+        cols.0 = faceColumn(i, p, bg, s, floor, right: false) ?? cols.0
+        cols.1 = faceColumn(i, p, bg, s, floor, right: true) ?? cols.1
+        for (me, c) in [(false, cols.0), (true, cols.1)] {
+            guard let c = c else { continue }
+            let x0 = me ? Int(p.maxX) - c.upperBound : Int(p.minX) + c.lowerBound
+            let m = (0..<H).map { y -> Bool in var n = 0; for x in x0..<x0 + c.count where i.at(x, Int(p.minY) + y).far(bg) { n += 1 }; return n > c.count / 4 }
+            for r in runs(m, gap: Int(5 * s)) where r.lowerBound > 2 && r.upperBound < H - 2 && CGFloat(r.count) > 20 * s && r.count < c.count * 3 / 2 && r.upperBound < floor {
+                let y = top + r.lowerBound
+                if faces.suffix(60).contains(where: { $0.me == me && abs($0.y - y) < Int(10 * s) }) { continue }
+                // рядом с аватаркой всегда есть зазор
+                let gx = me ? x0 - Int(3 * s) : x0 + c.count + Int(3 * s)
+                if (r.lowerBound..<r.upperBound).filter({ i.at(gx, Int(p.minY) + $0).far(bg) }).count > r.count / 3 { continue }
+                let box = CGRect(x: x0, y: Int(p.minY) + r.lowerBound, width: c.count, height: r.count), h = dhash(i, box.insetBy(dx: 2 * s, dy: 2 * s))
+                var f = known.first { ($0.0 ^ h).nonzeroBitCount <= 6 }?.1
+                if f == nil { f = "avatars/\(me ? "me" : "a")_\(String(h, radix: 16)).png"; known.append((h, f!)); if let c = i.crop(box) { savePNG(c, dir + "/" + f!) } }
+                faces.append(Face(y: y, me: me, file: f!))
+            }
+        }
+        // фото: крупные пёстрые пятна между столбцами аватарок
+        let cell = Int(4 * s), gx0 = Int(p.minX) + (cols.0?.upperBound ?? Int(60 * s)) + Int(3 * s), gx1 = Int(p.maxX) - (cols.1?.upperBound ?? Int(60 * s)) - Int(3 * s)
+        let cw = max((gx1 - gx0) / cell, 1), ch = H / cell
+        var on = [Bool](repeating: false, count: cw * ch), used = on
+        for cy in 0..<ch { for cx in 0..<cw {
+            var c = 0
+            for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] where i.at(gx0 + cx * cell + dx * cell / 2, Int(p.minY) + cy * cell + dy * cell / 2).far(bg, 6) { c += 1 }
+            on[cy * cw + cx] = c >= 2
+        } }
+        for st in 0..<cw * ch where on[st] && !used[st] {
+            var q = [st], k = 0; used[st] = true
+            var x0 = cw, x1 = 0, y0 = ch, y1 = 0
+            while k < q.count {
+                let c = q[k]; k += 1
+                let x = c % cw, y = c / cw
+                x0 = min(x0, x); x1 = max(x1, x); y0 = min(y0, y); y1 = max(y1, y)
+                for (nx, ny) in [(x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)] where nx >= 0 && nx < cw && ny >= 0 && ny < ch && on[ny * cw + nx] && !used[ny * cw + nx] { used[ny * cw + nx] = true; q.append(ny * cw + nx) }
+            }
+            let r = CGRect(x: gx0 + x0 * cell, y: Int(p.minY) + y0 * cell, width: (x1 - x0 + 1) * cell, height: (y1 - y0 + 1) * cell)
+            guard r.width > 20 * s, r.height > 24 * s, y0 > 0, q.count * 10 > (x1 - x0 + 1) * (y1 - y0 + 1) * 6 else { continue }
+            let whole = y1 < ch - 1 && y1 * cell < floor, y = top + y0 * cell
+            var hist: [Int: Int] = [:], n = 0
+            for yy in stride(from: Int(r.minY), to: Int(r.maxY), by: 3) { for xx in stride(from: Int(r.minX), to: Int(r.maxX), by: 3) { let c = i.at(xx, yy); hist[(c.r >> 4) << 8 | (c.g >> 4) << 4 | c.b >> 4, default: 0] += 1; n += 1 } }
+            let share = Double(hist.values.max() ?? 0) / Double(max(n, 1))
+            if share > 0.45, opt.exact, !exactOff, whole || r.height > CGFloat(H) * 0.45,
+               tried.suffix(80).filter({ abs($0.0 - y) < Int(14 * s) && abs($0.1 - r.minX) < 14 * s }).count < 2 {
+                let missed = copyMisses
+                let at = CGPoint(x: r.midX, y: r.minY + min(r.height / 2, 60 * s))
+                if let c = copyMessage(at) { copied.append(Copied(y: y, h: Int(r.height), x: r.minX, clip: c)) }
+                for _ in 0..<(copyMisses > missed ? 1 : 2) { tried.append((y, r.minX)) }
+                if copyHits == 0 && copyMisses >= 6 && !(opt.mode == "auto" && drv.background) { exactOff = true; log("Меню «Копировать» не срабатывает, беру текст распознаванием") }
+            }
+            guard whole, r.width > 48 * s, r.height > 48 * s else { continue }
+            if media.suffix(60).contains(where: { abs($0.y - y) < Int(14 * s) && abs($0.x - r.minX) < 14 * s }) { continue }
+            var kind = "photo"
+            if share > 0.45 {
+                // однотонное: это пузырь или карточка, кроме снимков документов с мелким текстом
+                guard r.height > 90 * s, hist.count > 24, let c = i.crop(r) else { continue }
+                let hs = ocrPass(c, ["zh-Hans", "en-US"]).map { $0.box.height }.sorted()
+                guard hs.count >= 4, hs[hs.count / 2] < 9 * s else { continue }
+                kind = "document-photo"
+            }
+            var file: String?
+            res.photos += 1
+            let base = String(format: "%@/photos/p%05d", dir, res.photos)
+            if opt.photos && !viewerBroken && !channel { file = grabMedia(CGPoint(x: r.midX, y: r.midY), base) }
+            if file != nil { res.photosFull += 1 } else if let c = i.crop(r) { file = base + "-chat.png"; savePNG(c, file!) }
+            media.append(Media(y: y, h: Int(r.height), x: r.minX, file: file.map { "photos/" + ($0 as NSString).lastPathComponent }, kind: kind))
+        }
+        // текст
+        let ox = CGFloat(cols.0?.upperBound ?? 0), oy = CGFloat(cols.1?.upperBound ?? 0)
+        // распознаём только новое сверху и запас на строку, разрезанную краем прошлого кадра
+        let deep = min(CGFloat(H), CGFloat(fresh) + 90 * s)
+        guard let crop = i.crop(CGRect(x: p.minX + ox, y: p.minY, width: p.width - ox - oy, height: deep)) else { return }
+        let t = top, fr = frame
+        slots.wait(); group.enter()
+        queue.async {
+            var found: [Seen] = []
+            let edge = 3 * s, lowest = CGFloat(floor == H ? H : floor)
+            for l in autoreleasepool(invoking: { ocr(crop) }) {
+                let x = l.box.minX + ox, y0 = l.box.minY, y1 = l.box.maxY
+                if y0 <= edge || y1 >= deep - edge || y1 >= lowest { continue }
+                let plain = !i.at(Int(p.minX + x - 4 * s), Int(p.minY + l.box.midY)).far(bg, 6)
+                found.append(Seen(text: l.text, x: x, y: t + Int(y0), w: l.box.width, h: l.box.height, fy: Int(y0), frame: fr, conf: l.conf, plain: plain))
+            }
+            lock.lock(); texts += found; lock.unlock()
+            slots.signal(); group.leave()
+        }
+    }
+
+    autoreleasepool { process(img, fresh: H) }
+    var rows = Rows(img, p), stuck = 0
+    // шаг такой, чтобы любое фото хотя бы раз попало на экран целиком
+    let step = max(CGFloat(H) * 0.3 / s, min(CGFloat(H) * 0.55 / s, CGFloat(H) / s - 64 - 260))
+    while true {
+        if copyHits == 0 && copyMisses >= 6 && !exactOff && drv.background && opt.mode == "auto" { copyMisses = 0; throw Trouble.disturbed("меню WeChat в фоне не слушается") }
+        drv.scroll(center, step)
+        var n = try drv.settled(p)
+        if sameFraction(headImg, n, head) < 0.8 {
+            let was = squash(headImg.crop(head).map { ocr($0).map { $0.text }.joined() } ?? ""), now = squash(n.crop(head).map { ocr($0).map { $0.text }.joined() } ?? "")
+            if !now.isEmpty && !was.isEmpty && !now.hasPrefix(was.prefix(6)) && !was.hasPrefix(now.prefix(6)) { throw Trouble.disturbed("в WeChat открыли другой чат") }
+        }
+        var nr = Rows(n, p), m = shift(rows, nr, expect: Int(step * s))
+        if m == nil {
+            // проскочили: возвращаемся мелкими шагами, пока не найдём общий кусок
+            for _ in 0..<8 {
+                drv.scroll(center, -step * 0.4); n = try drv.settled(p); nr = Rows(n, p); m = shift(rows, nr, expect: 0)
+                if m != nil { break }
+            }
+        }
+        if let m = m {
+            if m.d < Int(4 * s) {
+                // стоим: либо начало истории, либо идёт подгрузка
+                stuck += 1
+                if stuck == 2 && pressMore(n, p, &res) { stuck = 0; pause(0.5); rows = nr; continue }
+                if stuck > 4 {
+                    // начало истории: убеждаемся, что окно ещё слушается, а не просто замерло
+                    if top < 0 {
+                        drv.scroll(center, -step); let c = try drv.settled(p)
+                        if abs(shift(Rows(c, p), rows, expect: Int(step * s))?.d ?? 999) < Int(4 * s) { throw Trouble.disturbed("WeChat перестал слушаться прокрутки") }
+                    }
+                    break
+                }
+                pause([0.4, 0.8, 1.6, 3.0][stuck - 1]); continue
+            }
+            stuck = 0; top -= m.d; autoreleasepool { process(n, fresh: m.d) }
+        } else {
+            res.gaps += 1; anim += 1
+            log("  Пропуск в истории около кадра \(frame): кадры не сошлись")
+            top -= H + Int(200 * s); autoreleasepool { process(n, fresh: H) }
+            if anim > 50 { throw Trouble.disturbed("кадры не сходятся") }
+        }
+        rows = nr
+        if frame % 50 == 0 { log("  ...\(frame) экранов") }
+    }
+    flush(); group.wait()
+
+    // страницы сняты от новых к старым, нумеруем от старых
+    for k in stride(from: page, to: 0, by: -1) {
+        let to = dir + String(format: "/pages/page_%05d.jpg", page - k + 1)
+        try? fm.removeItem(atPath: to); try? fm.moveItem(atPath: dir + String(format: "/pages/tmp_%05d.jpg", k), toPath: to)
+    }
+
+    // плавающие кнопки: один текст на одном месте экрана при разной прокрутке
+    var spots: [String: Set<Int>] = [:]
+    for t in texts { spots["\(t.fy / 4)|\(Int(t.x) / 4)|\(t.text)", default: []].insert(t.y - t.fy) }
+    texts.removeAll { t in (spots["\(t.fy / 4)|\(Int(t.x) / 4)|\(t.text)"]?.count ?? 0) >= max(4, frame / 4) && !t.plain }
+    // одна строка видна в нескольких кадрах: оставляем самую уверенную
+    var lines: [Seen] = [], near: [Int: [Int]] = [:]
+    for t in texts.sorted(by: { ($0.conf, $0.w) > ($1.conf, $1.w) }) {
+        let b = (t.y + Int(t.h / 2)) / 80
+        let dup = (-1...1).flatMap { near[b + $0] ?? [] }.contains { k in
+            let o = lines[k]
+            return abs(o.y + Int(o.h / 2) - t.y - Int(t.h / 2)) < Int(max(5 * s, min(o.h, t.h) * 0.5)) && min(o.x + o.w, t.x + t.w) - max(o.x, t.x) > 0.3 * min(o.w, t.w)
+        }
+        if !dup { near[b, default: []].append(lines.count); lines.append(t) }
+    }
+    lines.removeAll { t in media.contains { m in t.y > m.y - 2 && t.y < m.y + m.h && t.x > m.x - 4 && m.kind == "photo" && t.x < m.x + 400 * s && !t.plain } }
+    lines.sort { ($0.y, $0.x) < ($1.y, $1.x) }
+    faces.sort { $0.y < $1.y }
+
+    // сообщения
+    struct Out { var y: Int, author: String, me: Bool, avatar: String?, lines: [Seen], media: [Media], system: Bool }
+    var outs = faces.map { Out(y: $0.y, author: $0.me ? "Я" : "", me: $0.me, avatar: $0.file, lines: [], media: [], system: false) }
+    var sys: [Out] = []
+    func owner(_ y: Int) -> Int? {
+        var a = 0, b = outs.count
+        while a < b { let m = (a + b) / 2; if outs[m].y <= y + Int(6 * s) { a = m + 1 } else { b = m } }
+        return a > 0 ? a - 1 : nil
+    }
+    for l in lines {
+        if l.plain && abs(l.x + l.w / 2 - p.width / 2) < 14 * s {
+            sys.append(Out(y: l.y, author: "", me: false, avatar: nil, lines: [l], media: [], system: true)); continue
+        }
+        guard let k = owner(l.y) else { sys.append(Out(y: l.y, author: "?", me: false, avatar: nil, lines: [l], media: [], system: false)); continue }
+        if !outs[k].me && outs[k].author.isEmpty && outs[k].lines.isEmpty && l.plain && l.y < outs[k].y + Int(16 * s) { outs[k].author = l.text } else { outs[k].lines.append(l) }
+    }
+    for m in media { if let k = owner(m.y) { outs[k].media.append(m) } else { sys.append(Out(y: m.y, author: "?", me: false, avatar: nil, lines: [], media: [m], system: false)) } }
+    var exactAt = Set<Int>(), noCopyAt = Set<Int>(), docs: [Int: [String]] = [:]
+    for c in copied {
+        guard let k = owner(c.y) else {
+            if case .link(let u) = c.clip { res.links += 1; sys.append(Out(y: c.y + c.h - 1, author: "?", me: false, avatar: nil, lines: [Seen(text: u, x: c.x, y: c.y + c.h - 1, w: 1, h: 1, fy: 0, frame: 0, conf: 1, plain: false)], media: [], system: false)) }
+            continue
+        }
+        let inside = outs[k].lines.indices.filter { outs[k].lines[$0].y >= c.y - Int(4 * s) && outs[k].lines[$0].y < c.y + c.h }
+        switch c.clip {
+        case .text(let t):
+            guard alike(t, inside.map { outs[k].lines[$0].text }.joined()) else { continue }
+            if exactAt.contains(outs[k].y) { continue }
+            // у длинного сообщения на снимок копирования попал только верх, остальное прочитано ниже
+            let tail = outs[k].lines.indices.filter { !inside.contains($0) && outs[k].lines[$0].y >= c.y + c.h && covered(outs[k].lines[$0].text, t) }
+            for j in (inside + tail).sorted(by: >) { outs[k].lines.remove(at: j) }
+            outs[k].lines.insert(Seen(text: t, x: c.x, y: c.y, w: 1, h: 1, fy: 0, frame: 0, conf: 1, plain: false), at: inside.first.map { min($0, outs[k].lines.count) } ?? outs[k].lines.count)
+            exactAt.insert(outs[k].y)
+        case .absent: noCopyAt.insert(outs[k].y)
+        case .link(let u):
+            noCopyAt.insert(outs[k].y); res.links += 1
+            outs[k].lines.append(Seen(text: u, x: c.x, y: c.y + c.h, w: 1, h: 1, fy: 0, frame: 0, conf: 1, plain: false))
+        case .file(let f):
+            let to = "photos/" + (f as NSString).lastPathComponent
+            if !fm.fileExists(atPath: dir + "/" + to) { try? fm.copyItem(atPath: f, toPath: dir + "/" + to) }
+            if fm.fileExists(atPath: dir + "/" + to) { docs[outs[k].y, default: []].append(to) }
+        }
+    }
+    for k in outs.indices where !outs[k].me && outs[k].author.isEmpty && outs[k].lines.count > 1 {
+        let same = outs.filter { !$0.author.isEmpty && $0.avatar == outs[k].avatar }.map { $0.author }
+        if same.contains(where: { distance($0, outs[k].lines[0].text) <= 1 }) { outs[k].author = outs[k].lines.removeFirst().text }
+    }
+    // имя автора в группе: мелкий серый текст иногда читается с ошибкой, выравниваем по большинству с той же аватаркой
+    let others = outs.filter { !$0.me }, isGroup = others.filter { !$0.author.isEmpty }.count * 10 > others.count * 4
+    if !isGroup {
+        for k in outs.indices where !outs[k].me && !outs[k].author.isEmpty {
+            if !squash(outs[k].author).isEmpty { outs[k].lines.insert(Seen(text: outs[k].author, x: 0, y: outs[k].y, w: 1, h: 1, fy: 0, frame: 0, conf: 1, plain: true), at: 0) }
+            outs[k].author = ""
+        }
+    }
+    var votes: [String: [String: Int]] = [:]
+    for o in outs where !o.me && !o.author.isEmpty { votes[o.avatar ?? "", default: [:]][o.author, default: 0] += 1 }
+    for k in outs.indices where !outs[k].me && isGroup {
+        let v = votes[outs[k].avatar ?? ""] ?? [:]
+        guard let top = v.max(by: { ($0.value, $0.key) < ($1.value, $1.key) })?.key else { outs[k].author = "?"; continue }
+        if outs[k].author.isEmpty { let near = v.filter { distance($0.key, top) <= 2 }.reduce(0) { $0 + $1.value }; outs[k].author = near * 10 >= v.values.reduce(0, +) * 9 ? top : "?" } else if distance(outs[k].author, top) <= 2 { outs[k].author = top }
+    }
+    sys.removeAll { $0.system && moreWords.contains(squash($0.lines.map { $0.text }.joined())) }
+    var all = (outs + sys).sorted { $0.y < $1.y }
+    if channel {
+        // публикации канала идут без аватарок: собираем соседние строки в одну запись
+        var joined: [Out] = []
+        for o in all {
+            if var l = joined.last, !l.system, !o.system, l.author == "?" || l.author == row.name, let end = l.lines.last.map({ $0.y + Int($0.h) }) ?? l.media.last.map({ $0.y + $0.h }), o.y - end < Int(34 * s) {
+                l.lines += o.lines; l.media += o.media; joined[joined.count - 1] = l
+            } else { joined.append(o) }
+        }
+        all = joined
+        for k in all.indices where all[k].author == "?" { all[k].author = row.name }
+    }
+
+    let f = ISO8601DateFormatter()
+    var txt = "Чат: \(row.name)\nВыгружено: \(f.string(from: Date()))\n", json: [[String: Any]] = [], when = ""
+    for o in all {
+        let t = o.lines.map { $0.text }.joined(separator: "\n")
+        if o.system { if t.contains(":") || t.contains("：") { when = t; if res.from.isEmpty { res.from = t }; res.to = t }; txt += "\n— \(t) —\n"; json.append(["type": "system", "text": t]); continue }
+        let who = o.me ? "Я" : o.author.isEmpty ? row.name : o.author
+        var j: [String: Any] = ["type": o.media.isEmpty ? "message" : "media", "me": o.me, "author": who, "text": t, "time_marker": when]
+        if let a = o.avatar { j["avatar"] = a }
+        let fs = o.media.compactMap { $0.file } + (docs[o.y] ?? [])
+        if !t.isEmpty { res.texts += 1 }
+        if exactAt.contains(o.y) { res.exact += 1; j["exact"] = true } else if noCopyAt.contains(o.y) && !t.isEmpty { res.noCopy += 1 }
+        if t.isEmpty && fs.isEmpty { res.empty += 1; j["unread"] = true }
+        if !fs.isEmpty { j["files"] = fs }
+        json.append(j)
+        txt += "\(who): \(t.isEmpty && fs.isEmpty ? "[не распознано, смотри pages]" : t)\(fs.isEmpty ? "" : (t.isEmpty ? "" : " ") + "[фото/видео: \(fs.joined(separator: ", "))]")\n"
+        res.messages += 1
+    }
+    try txt.write(toFile: dir + "/chat.txt", atomically: true, encoding: .utf8)
+    try JSONSerialization.data(withJSONObject: ["name": row.name, "gaps": res.gaps, "messages": json], options: [.prettyPrinted, .sortedKeys]).write(to: URL(fileURLWithPath: dir + "/chat.json"))
+    return res
+}
+
+// MARK: - Все чаты
+
+let progressPath = opt.out + "/progress.json", basePath = opt.out + "/base.json"
+func readJSON(_ p: String) -> [String: Any] { ((try? JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: p)))) as? [String: Any]) ?? [:] }
+func writeJSON(_ v: Any, _ p: String) { try? JSONSerialization.data(withJSONObject: v, options: [.prettyPrinted, .sortedKeys]).write(to: URL(fileURLWithPath: p)) }
+
+var progress = (readJSON(progressPath) as? [String: [String: Any]]) ?? [:]
+if opt.redo { progress = [:] }
+/// База переписи: ключ чата -> имя, тип, папка, отпечаток экрана.
+var base: [String: [String: Any]] = (readJSON(basePath)["chats"] as? [String: [String: Any]]) ?? [:]
+var baseComplete = readJSON(basePath)["complete"] as? Bool ?? false
+var exporting = false
+var handled = Set<String>(), problems: [String] = [], count = 0, stopped = false
+
+/// Имя чата из ключа, без номера тёзки.
+func plain(_ k: String) -> String { k.components(separatedBy: "#")[0].components(separatedBy: "~")[0] }
+func picture(_ k: String) -> String { k.components(separatedBy: "#").last ?? "" }
+/// Разница аватарок. Правый верхний угол не сравниваем: там бывает красный кружок непрочитанных.
+func faceDistance(_ a: String, _ b: String) -> Int {
+    let p = bytes(picture(a)), q = bytes(picture(b))
+    guard p.count == 48, q.count == 48 else { return 999 }
+    var sum = 0
+    for k in 0..<48 where !(9..<12).contains(k) { sum += abs(p[k] - q[k]) }
+    return sum / 45
+}
+/// Чат считается тем же, только если имя совпало полностью и аватарка та же. Лучше открыть чат дважды, чем молча пропустить похожий.
+func sameKey(_ a: String, _ b: String) -> Bool {
+    a.components(separatedBy: "#")[0] == b.components(separatedBy: "#")[0] && faceDistance(a, b) <= 5
+}
+func isDone(_ k: String) -> Bool { handled.contains { sameKey($0, k) } || (exporting && progress.keys.contains { sameKey($0, k) }) }
+
+/// Длина самого длинного общего куска.
+func common(_ a: String, _ b: String) -> Int {
+    let a = Array(a), b = Array(b); var best = 0, d = [Int](repeating: 0, count: b.count + 1)
+    for i in a.indices { var p = 0; for j in b.indices { let t = d[j + 1]; d[j + 1] = a[i] == b[j] ? p + 1 : 0; p = t; best = max(best, d[j + 1]) } }
+    return best
+}
+
+/// Имя открытого чата и число участников, если это группа: у групп в шапке стоит «(12)».
+func headerName(_ i: Img) -> (name: String, members: Int) {
+    guard let c = i.crop(header(i, geo)) else { return ("", 0) }
+    let l = ocr(c).filter { $0.box.height > 8 * drv.scale }.sorted { $0.box.minX < $1.box.minX }
+    guard let f = l.max(by: { $0.box.height * min($0.box.width, 200) < $1.box.height * min($1.box.width, 200) }) else { return ("", 0) }
+    let t = l.filter { abs($0.box.midY - f.box.midY) < 6 * drv.scale }.map { $0.text }.joined(separator: " ")
+    guard let r = t.range(of: "\\s*[(（]\\s*\\d+\\s*[)）]", options: .regularExpression) else { return (t, 0) }
+    return (String(t[..<r.lowerBound]), Int(t[r].filter { $0.isNumber }) ?? 0)
+}
+
+enum Opened { case ok(String, Int), moved, other, folder }
+/// Открывает чат и проверяет, что под курсором была именно эта строка, а не соседняя: список переставляется, когда приходят сообщения.
+func open(_ row: Row, _ before: [Row]) throws -> Opened {
+    for _ in 0..<3 {
+        drv.click(row.center); pause(0.5)
+        let i = try drv.settled(), rows = listRows(i, geo, drv.scale)
+        // список сменился целиком: это папка со свёрнутыми чатами или каналами
+        let kept = before.filter { b in rows.contains { faceDistance($0.key, b.key) <= 5 } }.count
+        if before.count > 1 && kept * 3 < before.count { return .folder }
+        guard let n = rows.min(by: { abs($0.center.y - row.center.y) < abs($1.center.y - row.center.y) }),
+              abs(n.center.y - row.center.y) < 20 * drv.scale, faceDistance(n.key, row.key) <= 5 else { return .moved }
+        let h = headerName(i), a = squash(h.name), b = squash(row.name)
+        if b.isEmpty || common(a, b) >= min(4, max(1, b.count - 1)) { return .ok(h.name.isEmpty ? row.name : h.name, h.members) }
+    }
+    return .other
+}
+
+/// Средние яркости по сетке: грубый отпечаток куска экрана.
+func grid(_ i: Img, _ p: CGRect, _ nx: Int, _ ny: Int) -> String {
+    var o = ""
+    for cy in 0..<ny { for cx in 0..<nx {
+        var t = 0, n = 0
+        for y in stride(from: Int(p.minY + p.height * CGFloat(cy) / CGFloat(ny)), to: Int(p.minY + p.height * CGFloat(cy + 1) / CGFloat(ny)), by: 3) {
+            for x in stride(from: Int(p.minX + p.width * CGFloat(cx) / CGFloat(nx)), to: Int(p.minX + p.width * CGFloat(cx + 1) / CGFloat(nx)), by: 3) { t += i.lum(x, y); n += 1 }
+        }
+        o += String(format: "%02x", t / max(n, 1))
+    } }
+    return o
+}
+func fingerprint(_ i: Img) -> String { var p = geo.pane; p.size.height *= 0.8; return grid(i, p, 12, 12) }
+/// Полоса под перепиской: у обычных чатов там панель поля ввода, у каналов её нет.
+func footprint(_ i: Img) -> String { grid(i, CGRect(x: geo.pane.minX, y: geo.pane.maxY - 1, width: geo.pane.width, height: 44 * drv.scale), 32, 6) }
+func screenGap(_ a: String, _ b: String) -> Int {
+    let p = bytes(a), q = bytes(b)
+    return p.count == q.count && !p.isEmpty ? zip(p, q).reduce(0) { $0 + abs($1.0 - $1.1) } : 99999
+}
+func sameFoot(_ a: String, _ b: String) -> Bool {
+    let p = bytes(a), q = bytes(b)
+    return p.count == q.count && !p.isEmpty && zip(p, q).filter { abs($0 - $1) > 10 }.count * 100 <= p.count * 6
+}
+
+// MARK: - База: что вообще есть в WeChat
+
+let kinds = ["личный", "группа", "канал", "служебный"]
+let serviceNames: Set<String> = ["文件传输助手", "filetransfer", "微信团队", "wechatteam", "weixinteam", "微信支付", "wechatpay", "weixinpay", "服务通知", "servicenotifications", "servicenotification", "qq邮箱提醒", "腾讯新闻", "tencentnews", "передачафайлов"]
+func classify() {
+    let chats = base.filter { ($0.value["kind"] as? String) != "папка" && $0.value["foot"] is String }
+    let foot = { (k: String) -> String in base[k]?["foot"] as? String ?? "" }
+    // образец обычного поля ввода: берём у групп, а если групп нет, самый частый вид
+    var normal = chats.filter { ($0.value["members"] as? Int ?? 0) > 0 }.keys.map(foot)
+    if normal.isEmpty {
+        let some = chats.keys.sorted().prefix(40).map(foot)
+        let votes = some.map { a in some.filter { sameFoot(a, $0) }.count }
+        if let top = votes.indices.max(by: { votes[$0] < votes[$1] }) { normal = [some[top]] }
+    }
+    normal = normal.reduce(into: [String]()) { all, f in if all.count < 8 && !all.contains(where: { sameFoot($0, f) }) { all.append(f) } }
+    for (k, v) in chats {
+        let folder = squash(v["folder"] as? String ?? ""), channels = ["订阅", "公众", "服务号", "subscription", "official", "подписк"].contains { folder.contains($0) }
+        let kind: String
+        if serviceNames.contains(plain(k)) { kind = "служебный" }
+        else if v["members"] as? Int ?? 0 > 0 { kind = "группа" }
+        else if channels || !normal.contains(where: { sameFoot($0, foot(k)) }) { kind = "канал" }
+        else { kind = "личный" }
+        base[k]?["kind"] = kind
+        base[k]?["input"] = normal.contains { sameFoot($0, foot(k)) }
+    }
+}
+func exportable() -> [String] {
+    base.filter { v in (v.value["kind"] as? String ?? "") != "папка" && v.value["closed"] == nil && (opt.only == nil || squash(v.value["name"] as? String ?? "").contains(squash(opt.only!))) }
+        .sorted { ($0.value["order"] as? Int ?? 0) < ($1.value["order"] as? Int ?? 0) }.map { $0.key }
+}
+func pending() -> [String] { exportable().filter { progress[$0] == nil } }
+func summary() -> String {
+    let n = { (k: String) in base.values.filter { $0["kind"] as? String == k }.count }
+    return "В базе чатов: \(base.count - n("папка")). Личных \(n("личный")), групп \(n("группа")), каналов \(n("канал")), служебных \(n("служебный"))" + (n("папка") > 0 ? ". Папок со свёрнутыми чатами \(n("папка"))" : "")
+}
+func saveBase() {
+    writeJSON(["complete": baseComplete, "chats": base], basePath)
+    var csv = "\u{feff}№;Имя;Тип;Участников;Папка;Статус;Сообщений;С;По;Текст скопирован точно;Ссылок;Фото и видео;Пропусков;Где лежит\n"
+    let sorted = base.sorted { ($0.value["order"] as? Int ?? 0) < ($1.value["order"] as? Int ?? 0) }
+    for (n, e) in sorted.enumerated() {
+        let v = e.value, d = progress[e.key]
+        func t(_ x: Any?) -> String { "\"" + (x.map { "\($0)" } ?? "").replacingOccurrences(of: "\"", with: "\"\"") + "\"" }
+        let status = v["kind"] as? String == "папка" ? "папка" : d != nil ? "снят" : v["closed"] != nil ? "не открывается" : "ещё не снят"
+        let left = [String(n + 1), t(v["name"]), t(v["kind"]), t(v["members"] as? Int ?? 0 > 0 ? v["members"] : nil), t(v["folder"]), t(status)]
+        let right = [t(d?["messages"]), t(d?["from"]), t(d?["to"]), t(d?["exact"]), t(d?["links"]), t(d?["photos"]), t(d?["gaps"]), t(d?["dir"])]
+        csv += (left + right).joined(separator: ";") + "\n"
+    }
+    try? csv.write(toFile: opt.out + "/base.csv", atomically: true, encoding: .utf8)
+}
+func add(_ key: String, _ name: String, _ v: [String: Any]) {
+    var e = v
+    e["name"] = name; e["order"] = (base.values.compactMap { $0["order"] as? Int }.max() ?? 0) + 1
+    base[key] = e
+}
+
+/// Находит открытый чат в базе по имени, аватарке и содержимому либо даёт ему новый ключ.
+func identify(_ name: String, _ pic: String, _ screen: String, group: Int) -> (key: String, new: Bool) {
+    let sq = squash(name), me = sq + "#" + pic
+    let near = base.filter { $0.value["foot"] is String && faceDistance($0.key, me) <= 5 && distance(plain($0.key), sq) <= 2 }
+        .map { (key: $0.key, gap: screenGap($0.value["screen"] as? String ?? "", screen), exact: plain($0.key) == sq) }.sorted { $0.gap < $1.gap }
+    if let c = near.first(where: { $0.gap <= ($0.exact ? 60 : 20) }) { return (c.key, false) }
+    let same = near.filter { $0.exact }
+    guard let first = same.first else { return (me, true) }
+    if group > same.count { return (sq + "~\(same.count + 1)#" + pic, true) }
+    return (first.key, false)
+}
+
+// MARK: - Обход списка чатов
+
+let listPoint = { CGPoint(x: (geo.listL + geo.listR) / 2, y: (drv.win.frame.height * drv.scale) * 0.6) }
+var moves = 0, fails: [String: Int] = [:], verify = false, looked = Set<String>(), sweepNo = 0, inFolder: (row: Row, rows: [Row])?
+let baseWindows = Set(windows(drv.pid).map { $0.id })
+/// Чаты с одинаковыми именем и аватаркой: открываем каждый и сравниваем содержимое, чтобы не пропустить тёзку.
+var twins: [String: (size: Int, next: Int)] = [:], lastSeen: [String: Int] = [:], screenNo = 0
+func keyed(_ r: Row, _ k: String) -> Row { Row(name: r.name, avatar: r.avatar, center: r.center, key: k) }
+func nextTwin(_ rows: [Row]) -> (row: Row, group: Int)? {
+    if exporting {
+        // в базе остался неснятый чат с таким же именем и аватаркой
+        for (n, a) in rows.enumerated() {
+            let name = squash(a.name)
+            let wanted = base.contains { k, v in
+                progress[k] == nil && v["foot"] is String && faceDistance(k, a.key) <= 5 && !name.isEmpty && (plain(k).hasPrefix(name) || name.hasPrefix(plain(k)))
+            }
+            if wanted && looked.insert("\(sweepNo)|\(screenNo)|\(n)|\(name)").inserted { return (a, 1) }
+        }
+        return nil
+    }
+    for a in rows {
+        let group = rows.filter { sameKey($0.key, a.key) }
+        let id = twins.keys.first { sameKey($0, a.key) } ?? a.key
+        var t = twins[id] ?? (size: 1, next: 0)
+        if group.count > t.size { t = (size: group.count, next: 0); twins[id] = t }
+        if group.count > 1 && t.next < group.count { twins[id] = (size: t.size, next: t.next + 1); return (keyed(group[t.next], id), t.size) }
+        // на проверочном проходе тот же чат встретился снова далеко внизу: это другой чат, список так не переставляется
+        let before = lastSeen[id]
+        if verify { lastSeen[id] = screenNo }
+        if let b = before, verify, screenNo - b > 1, group.count == 1, t.size == 1 { twins[id] = (size: 2, next: 2); return (keyed(a, id), 2) }
+    }
+    return nil
+}
+
+/// Возврат из папки в общий список: стрелка слева над списком.
+func leaveFolder() throws {
+    guard let f = inFolder else { return }
+    for dx in [20, 14, 28, 40] as [CGFloat] {
+        drv.click(CGPoint(x: geo.listL + dx * drv.scale, y: geo.pane.minY * 0.5)); pause(0.6)
+        let rows = listRows(try drv.settled(), geo, drv.scale)
+        if f.rows.filter({ b in rows.contains { faceDistance($0.key, b.key) <= 5 } }).count * 2 >= f.rows.count { inFolder = nil; return }
+    }
+    throw Trouble.disturbed("не получается выйти из папки «\(f.row.name)», вернись к общему списку чатов вручную")
+}
+
+func export(_ row: Row, _ key: String, _ name: String, _ screen: String, _ list: Img) throws {
+    let kind = base[key]?["kind"] as? String ?? "личный", hasInput = base[key]?["input"] as? Bool ?? true
+    let chat = Row(name: name, avatar: row.avatar, center: row.center, key: key)
+    let safe = name.replacingOccurrences(of: "[/:\\\\*?\"<>|\\s]+", with: "_", options: .regularExpression)
+    let dir = opt.out + "/chats/" + safe.prefix(50) + "_" + short(key), part = dir + ".part"
+    try? fm.removeItem(atPath: part)
+    try fm.createDirectory(atPath: part, withIntermediateDirectories: true)
+    if let a = list.crop(row.avatar) { savePNG(a, part + "/avatar.png") }
+    log("Чат \(progress.count + 1) из \(exportable().count): \(name) (\(kind))")
+    let t0 = Date(), usual = geo
+    var r: ChatResult?
+    do {
+        if !hasInput {
+            // поля ввода нет, переписка занимает окно до самого низа
+            var g = geo
+            g.pane.size.height = drv.win.frame.height * drv.scale - 12 * drv.scale - g.pane.minY
+            if let c = try calibrate(), c.pane.maxY > geo.pane.maxY { g.pane.size.height = c.pane.maxY - g.pane.minY }
+            geo = g
+        }
+        defer { geo = usual }
+        r = try exportChat(chat, part, channel: kind == "канал" || !hasInput)
+    } catch Trouble.disturbed(let why) {
+        fails[key, default: 0] += 1
+        log("  Помешали: \(why). Попытка \(fails[key]!) из 3"); pause(3)
+        if why.contains("слуша") && opt.mode == "auto" { drv.background = false; log("Дальше работаю на переднем плане, мышь будет занята") }
+        _ = closeViewer(baseWindows)
+        if let g = try? prepare() { geo = g }
+        if fails[key]! < 3 { return }
+        handled.insert(row.key)
+    }
+    guard let ok = r else { problems.append("\(name): не снят, трижды помешали"); return }
+    handled.insert(row.key)
+    if fm.fileExists(atPath: dir) { try fm.moveItem(atPath: dir, toPath: dir + "-old-\(Int(Date().timeIntervalSince1970))") }
+    try fm.moveItem(atPath: part, toPath: dir)
+    count += 1
+    if ok.gaps > 0 { problems.append("\(name): пропусков \(ok.gaps)") }
+    if ok.empty > 0 { problems.append("\(name): не распознано сообщений \(ok.empty), они видны в pages") }
+    if ok.phone { problems.append("\(name): WeChat пишет, что более старая история осталась в телефоне") }
+    var e: [String: Any] = ["name": name, "kind": kind, "screen": screen, "dir": (dir as NSString).lastPathComponent, "messages": ok.messages]
+    e["exact"] = ok.exact; e["texts"] = ok.texts; e["no_copy"] = ok.noCopy; e["links"] = ok.links; e["from"] = ok.from; e["to"] = ok.to
+    e["gaps"] = ok.gaps; e["photos"] = ok.photos; e["photos_full"] = ok.photosFull; e["phone"] = ok.phone
+    progress[key] = e
+    writeJSON(progress, progressPath); saveBase()
+    let fromShot = ok.texts - ok.exact - ok.noCopy
+    log("  Готово: сообщений \(ok.messages), с \(ok.from) по \(ok.to), текст скопирован точно \(ok.exact), карточек и файлов \(ok.noCopy), прочитано со снимка \(fromShot)")
+    log("  Ссылок \(ok.links), фото и видео \(ok.photos) (открыто \(ok.photosFull)), пропусков \(ok.gaps), экранов \(ok.frames), \(Int(Date().timeIntervalSince(t0))) с")
+}
+
+/// Один проход списка сверху вниз. При переписи каждый новый чат попадает в базу, при выгрузке снимается.
+func sweep(_ folder: String) throws {
+    let outer = (lastSeen, screenNo)
+    lastSeen = [:]; screenNo = 0
+    defer { lastSeen = outer.0; screenNo = outer.1 }
+    var listRect: CGRect { CGRect(x: geo.listL, y: geo.pane.minY, width: geo.listR - geo.listL - 4, height: drv.win.frame.height * drv.scale - geo.pane.minY) }
+    var i = try drv.shot(), idle = 0
+    for _ in 0..<200 { drv.scroll(listPoint(), 3000); let n = try drv.settled(); if still(i, n, listRect) { break }; i = n }
+    while idle < 2 && !stopped {
+        i = try drv.settled()
+        let rows = listRows(i, geo, drv.scale), whole = rows.filter { $0.avatar.maxY < CGFloat(i.h) - 4 }
+        var target = whole.first { !isDone($0.key) }, group = 1
+        if target == nil, let t = nextTwin(whole) { target = t.row; group = t.group }
+        guard let row = target else {
+            screenNo += 1
+            drv.scroll(listPoint(), -(drv.win.frame.height * drv.scale) * 0.5 / drv.scale)
+            idle = still(i, try drv.settled(), listRect) ? idle + 1 : 0
+            continue
+        }
+        idle = 0
+        if exporting && (count >= opt.limit || Date().timeIntervalSince(startTime) > opt.minutes * 60) { stopped = true; return }
+        let known = base.first { ($0.value["kind"] as? String) == "папка" && sameKey($0.key, row.key) }
+        if let o = opt.only, exporting, known == nil, !squash(row.name).contains(squash(o)) { handled.insert(row.key); continue }
+        if exporting, let f = known, !pending().contains(where: { base[$0]?["folder"] as? String == f.value["name"] as? String }) { handled.insert(row.key); continue }
+        switch try open(row, whole) {
+        case .moved:
+            moves += 1
+            if moves > 20 { handled.insert(row.key); moves = 0; problems.append("\(row.name): строка всё время переезжает, пропущен") }
+        case .other:
+            fails[row.key, default: 0] += 1
+            if fails[row.key]! < 3 { _ = closeViewer(baseWindows); pause(1); continue }
+            handled.insert(row.key)
+            if !base.keys.contains(where: { sameKey($0, row.key) }) {
+                add(row.key, row.name, ["kind": "служебный", "folder": folder, "closed": true]); saveBase()
+                problems.append("\(row.name): не открывается как чат, посмотри вручную"); log("«\(row.name)» не открывается как чат")
+            }
+        case .folder:
+            handled.insert(row.key)
+            if known == nil { add(row.key, row.name, ["kind": "папка"]); log("Папка «\(row.name)», захожу внутрь") }
+            inFolder = (row, whole)
+            try sweep(row.name)
+            try leaveFolder()
+        case .ok(let name, let members):
+            moves = 0
+            i = try drv.settled()
+            let screen = fingerprint(i), id = identify(name, picture(row.key), screen, group: group)
+            if id.new {
+                add(id.key, name, ["members": members, "folder": folder, "screen": screen, "foot": footprint(i)])
+                if exporting { classify() }
+                saveBase()
+                if exporting { log("Новый чат, его не было в переписи: \(name)") }
+                else { log("  \(base.count). \(name)\(members > 0 ? ", группа, \(members) участников" : "")") }
+            }
+            if !exporting || progress[id.key] != nil { handled.insert(row.key); continue }
+            try export(row, id.key, name, screen, i)
+        }
+    }
+}
+/// Проход с восстановлением после помех.
+func pass() -> Bool {
+    for _ in 0..<6 {
+        do { try leaveFolder(); sweepNo += 1; try sweep(""); return true } catch {
+            log("Сбой при обходе списка: \(error)")
+            pause(3); if let g = try? prepare() { geo = g }
+        }
+    }
+    problems.append("список чатов пройден не до конца")
+    return false
+}
+
+if !baseComplete || opt.census {
+    log("Перепись: открываю каждый чат по одному разу и собираю базу")
+    let a = pass()
+    handled = handled.filter { k in base.keys.contains { sameKey($0, k) } }
+    verify = true
+    log("Проверяю список второй раз, не пропущен ли кто")
+    let b = pass()
+    verify = false; baseComplete = a && b
+    classify(); saveBase()
+}
+log(summary())
+log("База: \(opt.out)/base.csv")
+
+if !opt.census {
+    exporting = true
+    for n in 1...4 {
+        handled = []
+        if n > 1 { log("Сверка с базой: не снято \(pending().count), прохожу список ещё раз") }
+        _ = pass()
+        if stopped || pending().isEmpty { break }
+    }
+}
+
+// MARK: - Файлы и видео, которые WeChat уже скачал
+
+var fileCount = 0
+if opt.files && !stopped && !opt.census && opt.only == nil {
+    let roots = ["/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files", "/Documents/xwechat_files"].map { NSHomeDirectory() + $0 }
+    for root in roots {
+        for acc in (try? fm.contentsOfDirectory(atPath: root)) ?? [] {
+            for kind in ["file", "video"] {
+                let src = "\(root)/\(acc)/msg/\(kind)"
+                guard let e = fm.enumerator(atPath: src) else { continue }
+                for case let rel as String in e {
+                    var isDir: ObjCBool = false
+                    let from = src + "/" + rel, to = "\(opt.out)/files/\(acc)/\(kind)/\(rel)"
+                    guard fm.fileExists(atPath: from, isDirectory: &isDir), !isDir.boolValue, !fm.fileExists(atPath: to) else { continue }
+                    try? fm.createDirectory(atPath: (to as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+                    do { try fm.copyItem(atPath: from, toPath: to); fileCount += 1 } catch { problems.append("файл \(rel): \(error.localizedDescription)") }
+                }
+            }
+        }
+    }
+    if fileCount == 0 { problems.append("файлы и видео из папки WeChat: ничего не скопировано (нет доступа или другая папка)") }
+    log("Скопировано файлов и видео: \(fileCount)")
+}
+
+saveBase()
+let total = progress.values.reduce(0) { $0 + ($1["messages"] as? Int ?? 0) }, left = pending()
+var report = "\(summary())\nСнято чатов: \(progress.count) из \(exportable().count)\nСообщений: \(total)\nФайлов и видео из папки WeChat: \(fileCount)\n"
+if opt.census { report += "Это только перепись. Для выгрузки запусти без --census.\n" }
+else if stopped { report += "Остановлено по лимиту. Запусти ещё раз, продолжу со следующего чата.\n" }
+else { report += left.isEmpty ? "Сверка с базой: сняты все чаты.\n" : "Сверка с базой: НЕ СНЯТЫ \(left.count): " + left.compactMap { base[$0]?["name"] as? String }.joined(separator: ", ") + "\n" }
+for v in progress.values.sorted(by: { ($0["name"] as? String ?? "") < ($1["name"] as? String ?? "") }) {
+    let all = v["texts"] as? Int ?? 0, exact = v["exact"] as? Int ?? 0, cards = v["no_copy"] as? Int ?? 0, shot = all - exact - cards
+    report += "- \(v["name"] ?? ""): сообщений \(v["messages"] ?? 0), с \(v["from"] ?? "?") по \(v["to"] ?? "?"), текст скопирован точно \(exact), карточек и файлов \(cards), прочитано со снимка \(shot), пропусков \(v["gaps"] ?? 0)\n"
+}
+report += problems.isEmpty ? "Проблем нет.\n" : "Проблемы:\n" + problems.map { "- " + $0 }.joined(separator: "\n") + "\n"
+try? report.write(toFile: opt.out + "/report.txt", atomically: true, encoding: .utf8)
+var usage = rusage(); getrusage(RUSAGE_SELF, &usage)
+log("Память в пике: \(usage.ru_maxrss / 1_048_576) МБ")
+log("Итог\n" + report + "Папка: \(opt.out)")
+try? fm.removeItem(atPath: tmpDir)

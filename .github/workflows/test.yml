@@ -1,0 +1,57 @@
+name: test
+on:
+  push: {paths: [src/**, test/FakeWeChat.swift, test/check.py, test/only.txt, .github/workflows/test.yml]}
+  workflow_dispatch: {}
+concurrency: {group: test, cancel-in-progress: true}
+jobs:
+  pick:
+    runs-on: ubuntu-latest
+    outputs: {list: "${{ steps.p.outputs.list }}"}
+    steps:
+      - uses: actions/checkout@v4
+      - run: if command -v swiftc >/dev/null; then swiftc -parse src/wechat_export.swift && swiftc -parse test/FakeWeChat.swift; fi
+      - id: p
+        run: echo "list=$(jq -c --arg only "$(cat test/only.txt)" '[.[] | select($only == "" or (.name as $n | ($only | split(" ") | index($n))))]' test/matrix.json)" >> $GITHUB_OUTPUT
+  mac:
+    needs: pick
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.pick.outputs.list) }}
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: build
+        run: |
+          sw_vers -productVersion
+          mkdir -p WeChat.app/Contents/MacOS
+          swiftc -swift-version 5 -suppress-warnings ${{ matrix.flags }} src/wechat_export.swift -O -o wechat_export &
+          swiftc -swift-version 5 -suppress-warnings test/FakeWeChat.swift -O -o WeChat.app/Contents/MacOS/WeChat &
+          wait
+          test -x wechat_export && test -x WeChat.app/Contents/MacOS/WeChat
+      - name: run
+        run: |
+          D=~/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/wxid_fake/msg
+          mkdir -p $D/video/2026-12 $D/file/2026-12 && echo video > $D/video/2026-12/a.mp4 && echo pdf > $D/file/2026-12/договор.pdf
+          env ${{ matrix.env }} FAKE_TRUTH=$PWD/truth.json FAKE_CLICKS=$PWD/clicks.log WeChat.app/Contents/MacOS/WeChat > fake.log 2>&1 &
+          sleep 3
+          if [ "${{ matrix.cover }}" = 1 ]; then open -a TextEdit; sleep 3; fi
+          screencapture -x screen.png
+          if [ -n "${{ matrix.first }}" ]; then ./wechat_export --out $PWD/result ${{ matrix.args }} ${{ matrix.first }}; fi
+          ./wechat_export --out $PWD/result ${{ matrix.args }}
+          case "${{ matrix.args }}" in *--no-files*) ;; *) find result/files -type f; test "$(find result/files -type f | wc -l)" -eq 2;; esac
+      - name: check
+        if: always()
+        run: python3 test/check.py truth.json result clicks.log ${{ matrix.check }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: result-${{ matrix.name }}
+          path: |
+            result
+            screen.png
+            truth.json
+            fake.log
+            clicks.log
