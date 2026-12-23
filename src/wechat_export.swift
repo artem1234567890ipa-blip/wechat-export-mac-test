@@ -1354,18 +1354,27 @@ func add(_ key: String, _ name: String, _ v: [String: Any]) {
     base[key] = e
 }
 
+func windowSize() -> String { "\(Int(drv.win.frame.width))x\(Int(drv.win.frame.height))@\(drv.scale)" }
 /// Находит открытый чат в базе по имени, аватарке и содержимому либо даёт ему новый ключ.
 func identify(_ name: String, _ pic: String, _ screen: String, group: Int) -> (key: String, new: Bool) {
     let sq = squash(name), me = sq + "#" + pic, shades = bytes(screen), blank = (shades.max() ?? 0) - (shades.min() ?? 0) < 6
     let near = base.filter { $0.value["foot"] is String && faceDistance($0.key, me) <= 5 && distance(plain($0.key), sq) <= 2 }
         .map { (key: $0.key, gap: screenGap($0.value["screen"] as? String ?? "", screen), exact: plain($0.key) == sq) }.sorted { $0.gap < $1.gap }
-    if let c = near.first(where: { $0.exact ? $0.gap <= 60 : !blank && $0.gap <= 20 }) { return (c.key, false) }
     let same = near.filter { $0.exact }
-    guard let first = same.first else { return (me, true) }
     if exporting && same.count > 1 {
+        // тёзки: сначала сверяем с уже снятыми, потом ищем среди оставшихся
+        let taken = same.filter { progress[$0.key] != nil }, rest = same.filter { progress[$0.key] == nil }
+        if let t = taken.first(where: { screenGap(progress[$0.key]?["screen"] as? String ?? "", screen) <= 60 }) { return (t.key, false) }
+        if let t = rest.first(where: { $0.gap <= 60 }) { return (t.key, false) }
+        // окно поменяло размер после переписи, и снимки не сравнить: этот чат точно не из снятых, значит, один из оставшихся
+        let fair = taken.allSatisfy { progress[$0.key]?["size"] as? String == windowSize() }
+        if fair, let t = rest.first(where: { base[$0.key]?["size"] as? String != windowSize() }) { return (t.key, false) }
         // чат изменился, и непонятно, который это из тёзок: лучше снять лишний раз, чем записать под чужим ключом
-        return (sq + "~\(same.count + 1)#" + pic, true)
+        if !rest.isEmpty { return (sq + "~\(same.count + 1)#" + pic, true) }
+        if group <= same.count { return (same[0].key, false) }
     }
+    if let c = near.first(where: { $0.exact ? $0.gap <= 60 : !blank && $0.gap <= 20 }) { return (c.key, false) }
+    guard let first = same.first else { return (me, true) }
     if group > same.count { return (sq + "~\(same.count + 1)#" + pic, true) }
     return (first.key, false)
 }
@@ -1444,7 +1453,7 @@ func export(_ row: Row, _ key: String, _ name: String, _ screen: String, _ list:
     if fm.fileExists(atPath: dir) { try fm.moveItem(atPath: dir, toPath: dir + "-old-\(Int(Date().timeIntervalSince1970))") }
     try fm.moveItem(atPath: part, toPath: dir)
     count += 1
-    var e: [String: Any] = ["name": name, "kind": kind, "screen": screen, "dir": (dir as NSString).lastPathComponent, "messages": ok.messages]
+    var e: [String: Any] = ["name": name, "kind": kind, "screen": screen, "size": windowSize(), "dir": (dir as NSString).lastPathComponent, "messages": ok.messages]
     e["exact"] = ok.exact; e["texts"] = ok.texts; e["no_copy"] = ok.noCopy; e["links"] = ok.links; e["from"] = ok.from; e["to"] = ok.to
     e["gaps"] = ok.gaps; e["photos"] = ok.photos; e["photos_full"] = ok.photosFull; e["phone"] = ok.phone; e["empty"] = ok.empty; e["cut"] = ok.cut; e["one_screen"] = ok.oneScreen
     progress[key] = e
@@ -1502,7 +1511,7 @@ func sweep(_ folder: String) throws {
             i = try drv.settled()
             let screen = fingerprint(i), id = identify(name, picture(row.key), screen, group: group)
             if id.new {
-                add(id.key, name, ["members": members, "folder": folder, "screen": screen, "foot": footprint(i)])
+                add(id.key, name, ["members": members, "folder": folder, "screen": screen, "size": windowSize(), "foot": footprint(i)])
                 if exporting { if id.key.contains("~") { base[id.key]?["late"] = true }; classify() }
                 saveBase()
                 if exporting { log("Новый чат, его не было в переписи: \(name)") }
