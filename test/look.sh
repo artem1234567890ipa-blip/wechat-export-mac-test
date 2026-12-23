@@ -15,5 +15,22 @@ for r in csv.reader(open(sys.argv[1] + "/base.csv", encoding="utf-8-sig"), delim
 P
 )
 [ "$B" = "$(cat $D/base.json $D/base.csv $D/progress.json | shasum)" ] || { echo "ПРОВЕРКА ИЗМЕНИЛА ВЫГРУЗКУ"; bad=1; }
-[ $bad = 0 ] && echo "ИТОГ ПРОСМОТРА: каждый чат открылся верно, выгрузка не изменилась"
+# отдельная копия базы, в которой нет чата Olga: --redo --only должен найти его в списке и снять
+python3 - $D $D-short <<'P' || bad=1
+import json, os, sys
+a, b = sys.argv[1:]
+os.makedirs(b)
+base = json.load(open(a + "/base.json")); done = json.load(open(a + "/progress.json"))
+rest = lambda c: {k: v for k, v in c.items() if v.get("name") != "Olga"}
+json.dump({**base, "chats": rest(base["chats"])}, open(b + "/base.json", "w"))
+json.dump(rest(done), open(b + "/progress.json", "w"))
+P
+./wechat_export --out $D-short --mode auto --no-files --redo --only "Olga" | tail -25
+python3 - $D-short <<'P' || { echo "ПРОВЕРКА: пропавший чат не вернулся"; bad=1; }
+import json, sys
+b = list(json.load(open(sys.argv[1] + "/base.json"))["chats"].values()); p = list(json.load(open(sys.argv[1] + "/progress.json")).values())
+n = [sum(v.get("name") == "Olga" for v in x) for x in (b, p)]
+assert n == [1, 1] and len(b) == 10 and len(p) == 9, (n, len(b), len(p))
+P
+[ $bad = 0 ] && echo "ИТОГ ПРОСМОТРА: каждый чат открылся верно, выгрузка не изменилась, пропавший чат вернулся"
 exit $bad

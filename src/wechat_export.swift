@@ -1610,7 +1610,9 @@ if looking {
     exit(0)
 }
 
-if !baseComplete || opt.census {
+let absent = opt.only != nil && exportable().isEmpty
+if absent { log("В базе нет чата «\(opt.only!)», прохожу список заново") }
+if !baseComplete || opt.census || absent {
     log("Перепись: открываю каждый чат по одному разу и собираю базу")
     _ = pass()
     handled = handled.filter { k in base.contains { $0.value["kind"] as? String != "папка" && sameKey($0.key, k) } }

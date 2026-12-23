@@ -23,5 +23,9 @@ chmod +x "$OUT/look.sh"
 cd "$OUT" || exit 1
 echo "Проверяю. Это надолго, WeChat не трогай и не закрывай."
 export BASH_DEFAULT_TIMEOUT_MS=900000 BASH_MAX_TIMEOUT_MS=1800000
-"$C" -p --restricted --strict-mcp-config --no-session-persistence --tools "Read,Grep,Glob,Bash" --allowedTools "Read" "Grep" "Glob" "Bash(./look.sh:*)" < "$HERE/check-claude.md" | tee "$OUT/проверка-клодом.txt"
+"$C" -p --restricted --strict-mcp-config --no-session-persistence --tools "Read,Grep,Glob,Bash" --allowedTools "Read,Grep,Glob,Bash(./look.sh:*)" < "$HERE/check-claude.md" | tee "$OUT/проверка-клодом.txt"
+if [ "${PIPESTATUS[0]}" != 0 ]; then
+  echo "Проверка не закончена. Если выше написано про вход, набери: $C auth login, войди в свой аккаунт и запусти проверку снова."
+  exit 1
+fi
 echo "Итог сохранён: $OUT/проверка-клодом.txt"
