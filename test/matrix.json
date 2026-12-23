@@ -1,10 +1,10 @@
 [
+{"name": "killed-in-folder", "os": "macos-15-intel", "env": "FAKE_FOLDER=1 FAKE_OPEN=\"Trade News\"", "args": "--mode auto --no-files", "check": "--exact", "cover": "1", "kill": "1"},
 {"name": "many-chats", "os": "macos-15-intel", "env": "FAKE_ALL=1", "args": "--mode auto --no-files", "cover": "1", "check": "--exact"},
 {"name": "many-chats-custom-menu", "os": "macos-26-intel", "env": "FAKE_ALL=1 FAKE_DARK=1 FAKE_MENU=custom FAKE_RESIZE=folder", "args": "--mode background --no-files", "check": "--exact", "cover": "1", "flags": "-D TEST_RETINA"},
 {"name": "june-group", "os": "macos-15-intel", "env": "FAKE_LONG=1", "args": "--mode auto", "check": "--exact", "cover": "1"},
 {"name": "small-native", "os": "macos-15-intel", "env": "FAKE_SMALL=1", "args": "--mode auto --no-files", "check": "--exact", "cover": "1"},
 {"name": "fallback-resume-macos26", "os": "macos-26-intel", "env": "FAKE_SMALL=1 FAKE_BG=0 FAKE_COPY=0", "args": "--mode auto --no-files", "first": "--limit 2", "check": "--exact", "cover": "0"},
 {"name": "retina-resize", "os": "macos-15-intel", "env": "FAKE_SMALL=1 FAKE_DARK=1 FAKE_RESIZE=70 FAKE_MENU=custom", "args": "--mode background --no-files", "flags": "-D TEST_RETINA", "check": "--exact", "cover": "1"},
-{"name": "tiny-foreground", "os": "macos-26-intel", "env": "FAKE_TINY=1 FAKE_BG=0 FAKE_COPY=0", "args": "--mode auto --no-files", "first": "--limit 1", "check": "--exact", "cover": "0"},
-{"name": "killed-in-folder", "os": "macos-15-intel", "env": "FAKE_FOLDER=1 FAKE_OPEN=\"Trade News\"", "args": "--mode auto --no-files", "check": "--exact", "cover": "1", "kill": "1"}
+{"name": "tiny-foreground", "os": "macos-26-intel", "env": "FAKE_TINY=1 FAKE_BG=0 FAKE_COPY=0", "args": "--mode auto --no-files", "first": "--limit 1", "check": "--exact", "cover": "0"}
 ]

@@ -623,7 +623,8 @@ func prepare() throws -> Geometry? {
     let g = Geometry(listL: CGFloat(l), listR: CGFloat(r), pane: .zero), rows = listRows(a, g, s)
     for row in rows.prefix(10) {
         drv.click(row.center); pause(0.8)
-        if inFolder == nil && rows.count > 1 && swapped(rows, listRows(try drv.settled(), g, s)) {
+        let now = listRows(try drv.settled(), g, s)
+        if inFolder == nil && rows.count > 1 && swapped(rows, now) {
             setFolder(row.name, row.key, rows); try leaveFolder(g); continue
         }
         guard let c = try calibrate() else { continue }
