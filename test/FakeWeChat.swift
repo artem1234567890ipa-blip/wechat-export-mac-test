@@ -165,7 +165,8 @@ final class Main: NSView {
     var listOffset: CGFloat = 0, tick = 0, viewer: Viewer?
     let nav: CGFloat = 60, listW: CGFloat = 240, headH: CGFloat = 56, inputH: CGFloat = 130, rowH: CGFloat = 64, listTop: CGFloat = 56
     var cache: [Int: NSImage] = [:]
-    var folder: Chat?, shown: [Chat] { folder?.inner ?? chats }
+    var folder: Chat?
+    var shown: [Chat] { folder?.inner ?? chats }
     override var isFlipped: Bool { true }
     override func acceptsFirstMouse(for e: NSEvent?) -> Bool { true }
     override init(frame: NSRect) {
