@@ -1,5 +1,5 @@
 """Сверяет выгрузку с эталоном поддельного WeChat. Использование: check.py truth.json out_dir clicks.log"""
-import json, os, re, sys
+import difflib, json, os, re, sys
 
 truth = json.load(open(sys.argv[1], encoding="utf-8"))
 out, clicks = sys.argv[2], sys.argv[3]
@@ -8,6 +8,10 @@ bad, loose = [], []
 
 def sq(s):
     return re.sub(r"\W", "", s.lower())
+
+
+def same(a, b):
+    return difflib.SequenceMatcher(None, sq(a), sq(b)).ratio()
 
 
 got = []
@@ -62,6 +66,24 @@ for t in truth:
         print(f"   ссылок из карточек {len(have)}/{len(urls)}")
         if len(have) != len(urls) and "--exact" in sys.argv:
             bad.append(f"{t['name']}: не все ссылки")
+    # перевод, цитата, время и системные строки
+    if any(m.get("when") for m in t["messages"]):
+        for a, b in zip(real, mine):
+            for k, j in (("quote", "quote"), ("trans", "translation")):
+                if same(a[k], b.get(j, "")) < 0.85:
+                    bad.append(f"{t['name']}: {j} «{a[k][:60]}» стало «{b.get(j, '')[:60]}» у {a['text'][:20]!r}")
+        want_t, have_t = [m["when"] for m in t["messages"] if m["kind"] == "time"], [m["text"] for m in g["messages"] if m["type"] == "system" and m.get("time")]
+        print(f"   время верно {sum(a == b for a, b in zip(want_t, have_t))}/{len(want_t)}, цитат {sum(bool(m.get('quote')) for m in mine)}/{sum(bool(m['quote']) for m in real)}, переводов {sum(bool(m.get('translation')) for m in mine)}/{sum(bool(m['trans']) for m in real)}")
+        if want_t != have_t:
+            bad.append(f"{t['name']}: время {[x for x in zip(want_t, have_t) if x[0] != x[1]][:5]} всего {len(have_t)}/{len(want_t)}")
+        want_s, have_s = [m["text"] for m in t["messages"] if m["kind"] == "system"], [m["text"] for m in g["messages"] if m["type"] == "system" and not m.get("time")]
+        for a, b in zip(want_s, have_s):
+            if same(a, b) < 0.85:
+                bad.append(f"{t['name']}: системная строка «{a}» стала «{b}»")
+        if len(want_s) != len(have_s):
+            bad.append(f"{t['name']}: системных строк {len(have_s)}/{len(want_s)}: {have_s}")
+        if same(t["name"], g["name"]) < 0.9:
+            bad.append(f"имя чата «{t['name']}» стало «{g['name']}»")
     if t.get("channel"):
         if lost or dup or order != sorted(order) or g["gaps"]:
             bad.append(line)
@@ -73,6 +95,7 @@ for t in truth:
     if len(real) != len(mine) or lost or dup or order != sorted(order) or side or author or wrong or g["gaps"] or len(files) != len(media) or len(full) != len(files) or miss:
         bad.append(line)
         print("   потеряны:", lost[:10], "дубли:", dup[:5])
+        print("   авторы:", [(a["who"], b["author"]) for a, b in zip(real, mine) if not a["me"] and sq(a["who"]) != sq(b["author"])][:6])
 
 b = json.load(open(out + "/base.json", encoding="utf-8"))
 kinds = {}

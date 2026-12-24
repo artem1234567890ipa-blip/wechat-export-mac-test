@@ -7,7 +7,7 @@
 //
 // Сборка и запуск: ./run.command  (или swiftc -O wechat_export.swift -o wechat_export && ./wechat_export)
 // Ключи: --check, --only "имя", --limit N, --mode auto|background|foreground, --minutes N,
-//        --out папка, --no-photos, --no-files, --no-copy, --redo, --census (только перепись чатов)
+//        --trial (проба на трёх чатах с самопроверкой), --out папка, --no-photos, --no-files, --no-copy, --redo, --census (только перепись чатов)
 // Для проверки готовой выгрузки: --look-list (снимки списка чатов), --look N [--oldest] [--screens K]
 //        (снимки начала или конца чата с номером N из base.csv). Ничего не выгружают и базу не меняют.
 //
@@ -26,7 +26,7 @@ struct Options {
     var out = NSHomeDirectory() + "/wechat-export-full"
     var mode = "auto", only: String?, limit = Int.max, minutes = Double.infinity
     var photos = true, files = true, exact = true, redo = false, check = false, census = false
-    var look: Int?, lookList = false, oldest = false, screens = 2
+    var trial = false, look: Int?, lookList = false, oldest = false, screens = 2
 }
 var opt = Options()
 do {
@@ -49,6 +49,7 @@ do {
         case "--redo": opt.redo = true
         case "--check": opt.check = true
         case "--census": opt.census = true
+        case "--trial": opt.trial = true; opt.limit = 3; opt.files = false
         case "--look": opt.look = Int(value(k)) ?? 0
         case "--look-list": opt.lookList = true
         case "--oldest": opt.oldest = true
@@ -345,7 +346,8 @@ func shift(_ old: Rows, _ new: Rows, expect: Int) -> (d: Int, score: Double)? {
 
 // MARK: - Распознавание
 
-struct Line { var text: String, box: CGRect, conf: Float }   // box в пикселях, начало сверху слева
+struct Line { var text: String, box: CGRect, conf: Float, words: [Word] = [] }   // box в пикселях, начало сверху слева
+struct Word { var text: String, x0: CGFloat, x1: CGFloat }
 
 func ocrPass(_ img: CGImage, _ langs: [String]) -> [Line] { autoreleasepool { ocrRaw(img, langs) } }
 func ocrRaw(_ img: CGImage, _ langs: [String]) -> [Line] {
@@ -356,8 +358,42 @@ func ocrRaw(_ img: CGImage, _ langs: [String]) -> [Line] {
     return (r.results ?? []).compactMap { (o: VNRecognizedTextObservation) -> Line? in
         guard let c = o.topCandidates(1).first else { return nil }
         let b = o.boundingBox
-        return Line(text: c.string, box: CGRect(x: b.minX * w, y: (1 - b.maxY) * h, width: b.width * w, height: b.height * h), conf: c.confidence)
+        return Line(text: c.string, box: CGRect(x: b.minX * w, y: (1 - b.maxY) * h, width: b.width * w, height: b.height * h), conf: c.confidence, words: split(c, b, w))
     }
+}
+/// Куски строки с их местом: подряд идущие иероглифы либо слово другим письмом.
+func split(_ c: VNRecognizedText, _ b: CGRect, _ w: CGFloat) -> [Word] {
+    let t = c.string
+    var out: [Word] = [], i = t.startIndex
+    func wide(_ x: Character) -> Bool { x.unicodeScalars.contains { (0x2e80...0x9fff).contains($0.value) || (0xff00...0xff60).contains($0.value) } }
+    // ширина знаков: иероглиф примерно вдвое шире буквы
+    func units(_ r: Range<String.Index>) -> CGFloat { t[r].reduce(0) { $0 + (wide($1) ? 2 : 1) } }
+    let all = max(units(t.startIndex..<t.endIndex), 1)
+    while i < t.endIndex {
+        if t[i] == " " { i = t.index(after: i); continue }
+        let kind = wide(t[i])
+        var j = i
+        while j < t.endIndex, t[j] != " ", wide(t[j]) == kind { j = t.index(after: j) }
+        var x0 = b.minX + b.width * units(t.startIndex..<i) / all, x1 = b.minX + b.width * units(t.startIndex..<j) / all
+        // точное место, если распознавание его отдаёт не на всю строку сразу
+        if let q = try? c.boundingBox(for: i..<j)?.boundingBox, q.width > 0, q.width < b.width * 0.98 || (i == t.startIndex && j == t.endIndex) { x0 = q.minX; x1 = q.maxX }
+        out.append(Word(text: String(t[i..<j]), x0: x0 * w, x1: x1 * w))
+        i = j
+    }
+    return out
+}
+/// Строка, где рядом русские слова и иероглифы: иероглифы берём из китайского прохода, остальное из русского.
+func mixed(_ zh: Line, _ ru: Line) -> Line {
+    let signs = zh.words.filter { han($0.text) > 0 }
+    let rest = ru.words.filter { r in !signs.contains { min($0.x1, r.x1) - max($0.x0, r.x0) > 0.5 * (r.x1 - r.x0) } }
+    guard !signs.isEmpty, rest.reduce(0, { $0 + cyr($1.text) }) >= 2 else { return zh }
+    let all = (signs + rest).sorted { $0.x0 < $1.x0 }
+    var t = ""
+    for (k, a) in all.enumerated() {
+        if k > 0, a.x0 - all[k - 1].x1 > zh.box.height * 0.18, !t.hasSuffix("、"), !a.text.hasPrefix("、") { t += " " }
+        t += a.text
+    }
+    return Line(text: t, box: zh.box.union(ru.box), conf: min(zh.conf, ru.conf), words: all)
 }
 func cyr(_ s: String) -> Int { s.unicodeScalars.filter { (0x400...0x4ff).contains($0.value) }.count }
 func han(_ s: String) -> Int { s.unicodeScalars.filter { (0x3400...0x9fff).contains($0.value) }.count }
@@ -379,7 +415,10 @@ func ocrBoth(_ img: CGImage) -> [Line] {
     for r in ocrPass(img, ["ru-RU", "en-US"]) {
         let hit = zh.indices.filter { let i = zh[$0].box.intersection(r.box); return !i.isNull && i.height > 0.5 * min(r.box.height, zh[$0].box.height) && i.width > 0.3 * min(r.box.width, zh[$0].box.width) }
         if hit.isEmpty { extra.append(r); continue }
-        if hit.contains(where: { han(zh[$0].text) > 0 }) { continue }
+        if hit.contains(where: { han(zh[$0].text) > 0 }) {
+            if cyr(r.text) >= 2 && hit.count == 1 { zh[hit[0]] = mixed(zh[hit[0]], r) }
+            continue
+        }
         if cyr(r.text) >= 2 || (hit.count == 1 && r.conf > zh[hit[0]].conf + 0.2) {
             zh[hit[0]] = r
             for k in hit.dropFirst().reversed() { zh.remove(at: k) }
@@ -844,6 +883,80 @@ func covered(_ line: String, _ exact: String) -> Bool {
     return l.isEmpty || squash(exact).contains(l) || (l.count >= 4 && alike(exact, line))
 }
 
+/// Отметка времени из переписки: «12/9 04:21», «Yesterday 02:34», «Monday 17:22», «07:23», «昨天 08:10», «2025/12/9 10:00».
+/// Двоеточие на мелком сером тексте часто читается точкой, поэтому принимаем и такие.
+func moment(_ raw: String, _ now: Date = Date()) -> (text: String, date: Date?)? {
+    let t = raw.trimmingCharacters(in: CharacterSet(charactersIn: " |—-·•.,"))
+    guard t.count <= 32, let c = t.range(of: "(上午|下午|凌晨|早上|中午|晚上)?\\s*\\d{1,2}\\s*[:：•·.÷∶]\\s*\\d{2}\\s*([AaPp][Mm])?$", options: .regularExpression) else { return nil }
+    let clock = String(t[c]), num = clock.components(separatedBy: CharacterSet.decimalDigits.inverted).compactMap { Int($0) }
+    guard num.count == 2, num[0] < 24, num[1] < 60 else { return nil }
+    var hour = num[0]
+    let low = clock.lowercased()
+    if (low.contains("pm") || low.contains("下午") || low.contains("晚上")) && hour < 12 { hour += 12 }
+    if (low.contains("am") || low.contains("凌晨")) && hour == 12 { hour = 0 }
+    let day = String(t[..<c.lowerBound]).trimmingCharacters(in: CharacterSet(charactersIn: " ,，")), cal = Calendar.current, today = cal.startOfDay(for: now)
+    func at(_ d: Date?) -> Date? { d.flatMap { cal.date(bySettingHour: hour, minute: num[1], second: 0, of: $0) } }
+    func done(_ d: Date?) -> (text: String, date: Date?) {
+        let hm = String(format: "%02d:%02d", hour, num[1])
+        guard let d = at(d) else { return (day.isEmpty ? hm : day + " " + hm, nil) }
+        let k = cal.dateComponents([.year, .month, .day], from: d)
+        return (String(format: "%04d-%02d-%02d ", k.year!, k.month!, k.day!) + hm, d)
+    }
+    if day.isEmpty { return done(today) }
+    let word = day.lowercased().filter { $0.isLetter }
+    if ["yesterday", "вчера", "昨天"].contains(where: { near($0, word) }) { return done(cal.date(byAdding: .day, value: -1, to: today)) }
+    let week = [["sunday", "воскресенье", "星期日", "星期天", "周日"], ["monday", "понедельник", "星期一", "周一"], ["tuesday", "вторник", "星期二", "周二"], ["wednesday", "среда", "星期三", "周三"],
+                ["thursday", "четверг", "星期四", "周四"], ["friday", "пятница", "星期五", "周五"], ["saturday", "суббота", "星期六", "周六"]]
+    if let k = week.firstIndex(where: { $0.contains { near($0, word) } }) {
+        let back = (cal.component(.weekday, from: today) - 1 - k + 7) % 7
+        return done(cal.date(byAdding: .day, value: -(back == 0 ? 7 : back), to: today))
+    }
+    // число и месяц, с годом или без
+    guard day.range(of: "^\\d{1,4}\\s*[/年月.-]\\s*\\d{1,2}(\\s*[/月日.-]\\s*(\\d{1,2}|\\d{4})?\\s*日?)?$", options: .regularExpression) != nil else { return nil }
+    let d = day.components(separatedBy: CharacterSet.decimalDigits.inverted).compactMap { Int($0) }
+    let year = cal.component(.year, from: now)
+    var y = year, m = d[0], n = d.count > 1 ? d[1] : 0
+    if d.count == 3 { if d[0] > 31 { y = d[0]; m = d[1]; n = d[2] } else { y = d[2] > 99 ? d[2] : 2000 + d[2] } }
+    func make(_ y: Int) -> Date? { let k = DateComponents(year: y, month: m, day: n); guard (1...12).contains(m), (1...31).contains(n), let r = cal.date(from: k), cal.component(.month, from: r) == m else { return nil }; return r }
+    if d.count == 2, let r = make(y), r > cal.date(byAdding: .day, value: 1, to: today)! { return done(make(year - 1)) }
+    return done(make(y))
+}
+/// Слово дня недели с одной-двумя неверно прочитанными буквами: «Mondav», «Yesterdav».
+func near(_ word: String, _ seen: String) -> Bool { word == seen || (word.count > 5 && distance(word, seen) <= 1) }
+
+/// Расстояние между именами в долях длины: 0 — одно и то же.
+func unlike(_ a: String, _ b: String) -> Double {
+    let a = Array(squash(a)), b = Array(squash(b))
+    if a.isEmpty || b.isEmpty { return 1 }
+    var d = Array(0...b.count)
+    for i in 0..<a.count { var p = d[0]; d[0] = i + 1; for j in 0..<b.count { let t = d[j + 1]; d[j + 1] = min(t + 1, d[j] + 1, p + (a[i] == b[j] ? 0 : 1)); p = t } }
+    return Double(d[b.count]) / Double(max(a.count, b.count))
+}
+
+/// Сколько первых строк пузыря занимает сам скопированный текст: ниже могут идти перевод или цитата.
+func ownLines(_ exact: String, _ lines: [String]) -> Int? {
+    if lines.isEmpty || alike(exact, lines.joined()) && !lines.contains(where: isTranslated) { return lines.count }
+    let a = Array(squash(exact))
+    if a.count < 4 {
+        guard let f = lines.first, squash(f).isEmpty || unlike(f, exact) <= 0.5 else { return nil }
+        return 1
+    }
+    // каждая пара букв засчитывается один раз: артикулы повторяются и в переводе
+    var pairs: [String: Int] = [:]
+    for i in 0..<a.count - 1 { pairs[String(a[i...i + 1]), default: 0] += 1 }
+    var sum = 0, best = 0, end = 0
+    for (k, l) in lines.enumerated() {
+        let b = Array(squash(l))
+        if b.count > 1 { for i in 0..<b.count - 1 { let q = String(b[i...i + 1]); if pairs[q, default: 0] > 0 { pairs[q]! -= 1; sum += 3 } else { sum -= 2 } } }
+        if sum > best { best = sum; end = k + 1 }
+    }
+    return end > 0 && alike(exact, lines[..<end].joined()) ? end : nil
+}
+func isTranslated(_ l: String) -> Bool {
+    let t = squash(l)
+    return t.hasSuffix("translatedbywechat") || t.hasSuffix("translatedbyweixin") || t.contains("由微信翻译") || t.contains("微信翻译") || (t.contains("переведено") && t.contains("wechat")) || (t.count > 14 && t.count < 24 && unlike(t, "translatedbywechat") < 0.3)
+}
+
 // MARK: - Один чат
 
 struct Copied { var y: Int, h: Int, x: CGFloat, clip: Clip }
@@ -851,7 +964,7 @@ struct Copied { var y: Int, h: Int, x: CGFloat, clip: Clip }
 struct Seen { var text: String, x: CGFloat, y: Int, w: CGFloat, h: CGFloat, fy: Int, frame: Int, conf: Float, plain: Bool }
 struct Face { var y: Int, me: Bool, file: String }
 struct Media { var y: Int, h: Int, x: CGFloat, w: CGFloat, file: String?, kind: String }
-struct ChatResult { var messages = 0, exact = 0, texts = 0, noCopy = 0, from = "", to = "", phone = false, cut = false, oneScreen = false, links = 0, empty = 0, gaps = 0, photos = 0, photosFull = 0, frames = 0 }
+struct ChatResult { var messages = 0, exact = 0, texts = 0, noCopy = 0, from = "", to = "", phone = false, cut = false, oneScreen = false, links = 0, empty = 0, first: Date?, gaps = 0, photos = 0, photosFull = 0, frames = 0 }
 
 /// Столбец аватарок у левого (или правого) края переписки.
 func faceColumn(_ i: Img, _ p: CGRect, _ bg: RGB, _ s: CGFloat, _ floor: Int, right: Bool) -> Range<Int>? {
@@ -1092,7 +1205,7 @@ func exportChat(_ row: Row, _ dir: String, channel: Bool = false) throws -> Chat
     faces.sort { $0.y < $1.y }
 
     // сообщения
-    struct Out { var y: Int, author: String, me: Bool, avatar: String?, lines: [Seen], media: [Media], system: Bool }
+    struct Out { var y: Int, author: String, me: Bool, avatar: String?, lines: [Seen], media: [Media], system: Bool, notes: [String] = [], translated: [String] = [] }
     var outs = faces.map { Out(y: $0.y, author: $0.me ? "Я" : "", me: $0.me, avatar: $0.file, lines: [], media: [], system: false) }
     var sys: [Out] = []
     func owner(_ y: Int) -> Int? {
@@ -1101,7 +1214,7 @@ func exportChat(_ row: Row, _ dir: String, channel: Bool = false) throws -> Chat
         return a > 0 ? a - 1 : nil
     }
     for l in lines {
-        if l.plain && abs(l.x + l.w / 2 - p.width / 2) < 14 * s {
+        if l.plain && abs(l.x + l.w / 2 - p.width / 2) < (moment(l.text) != nil ? 40 : 14) * s {
             sys.append(Out(y: l.y, author: "", me: false, avatar: nil, lines: [l], media: [], system: true)); continue
         }
         guard let k = owner(l.y) else { sys.append(Out(y: l.y, author: "?", me: false, avatar: nil, lines: [l], media: [], system: false)); continue }
@@ -1109,7 +1222,9 @@ func exportChat(_ row: Row, _ dir: String, channel: Bool = false) throws -> Chat
     }
     for m in media { if let k = owner(m.y) { outs[k].media.append(m) } else { sys.append(Out(y: m.y, author: "?", me: false, avatar: nil, lines: [], media: [m], system: false)) } }
     var exactAt = Set<Int>(), noCopyAt = Set<Int>(), docs: [Int: [String]] = [:]
-    for c in copied {
+    // сверху вниз: первым идёт само сообщение, под ним перевод и цитата, у них своё меню «Копировать»
+    var taken: [Int: [(Int, Int)]] = [:]
+    for c in copied.sorted(by: { ($0.y, $0.h) < ($1.y, $1.h) }) {
         guard let k = owner(c.y) else {
             if case .link(let u) = c.clip { res.links += 1; sys.append(Out(y: c.y + c.h - 1, author: "?", me: false, avatar: nil, lines: [Seen(text: u, x: c.x, y: c.y + c.h - 1, w: 1, h: 1, fy: 0, frame: 0, conf: 1, plain: false)], media: [], system: false)) }
             continue
@@ -1117,11 +1232,23 @@ func exportChat(_ row: Row, _ dir: String, channel: Bool = false) throws -> Chat
         let inside = outs[k].lines.indices.filter { outs[k].lines[$0].y >= c.y - Int(4 * s) && outs[k].lines[$0].y < c.y + c.h }
         switch c.clip {
         case .text(let t):
-            guard alike(t, inside.map { outs[k].lines[$0].text }.joined()) else { continue }
-            if exactAt.contains(outs[k].y) { continue }
+            // тот же пузырь, снятый на соседнем кадре
+            if taken[outs[k].y, default: []].contains(where: { min($0.1, c.y + c.h) - max($0.0, c.y) > min($0.1 - $0.0, c.h) / 2 }) { continue }
+            guard let own = ownLines(t, inside.map { outs[k].lines[$0].text }) else { continue }
+            taken[outs[k].y, default: []].append((c.y, c.y + c.h))
+            // выше есть своё сообщение, значит, скопировалась цитата или перевод под ним
+            let above = outs[k].lines.contains { $0.y + Int($0.h / 2) < c.y && !$0.plain }
+            if exactAt.contains(outs[k].y) || above {
+                let translated = inside.contains { isTranslated(outs[k].lines[$0].text) }
+                if !inside.isEmpty, own >= inside.count - (translated ? 1 : 0) {
+                    for j in inside.reversed() { outs[k].lines.remove(at: j) }
+                    if translated { outs[k].translated.append(t) } else { outs[k].notes.append(t) }
+                }
+                continue
+            }
             // у длинного сообщения на снимок копирования попал только верх, остальное прочитано ниже
             let tail = outs[k].lines.indices.filter { !inside.contains($0) && outs[k].lines[$0].y >= c.y + c.h && covered(outs[k].lines[$0].text, t) }
-            for j in (inside + tail).sorted(by: >) { outs[k].lines.remove(at: j) }
+            for j in (inside.prefix(own) + tail).sorted(by: >) { outs[k].lines.remove(at: j) }
             outs[k].lines.insert(Seen(text: t, x: c.x, y: c.y, w: 1, h: 1, fy: 0, frame: 0, conf: 1, plain: false), at: inside.first.map { min($0, outs[k].lines.count) } ?? outs[k].lines.count)
             exactAt.insert(outs[k].y)
         case .absent: noCopyAt.insert(outs[k].y)
@@ -1151,7 +1278,7 @@ func exportChat(_ row: Row, _ dir: String, channel: Bool = false) throws -> Chat
     for k in outs.indices where !outs[k].me && isGroup {
         let v = votes[outs[k].avatar ?? ""] ?? [:]
         guard let top = v.max(by: { ($0.value, $0.key) < ($1.value, $1.key) })?.key else { outs[k].author = "?"; continue }
-        if outs[k].author.isEmpty { let near = v.filter { distance($0.key, top) <= 2 }.reduce(0) { $0 + $1.value }; outs[k].author = near * 10 >= v.values.reduce(0, +) * 9 ? top : "?" } else if distance(outs[k].author, top) <= 2 { outs[k].author = top }
+        if outs[k].author.isEmpty { let near = v.filter { distance($0.key, top) <= 2 }.reduce(0) { $0 + $1.value }; outs[k].author = near * 10 >= v.values.reduce(0, +) * 9 ? top : "?" } else if distance(outs[k].author, top) <= 2 || (v[outs[k].author, default: 0] * 3 <= v[top]! && unlike(outs[k].author, top) <= 0.6) { outs[k].author = top }
     }
     sys.removeAll { $0.system && moreWords.contains(squash($0.lines.map { $0.text }.joined())) }
     var all = (outs + sys).sorted { $0.y < $1.y }
@@ -1168,13 +1295,35 @@ func exportChat(_ row: Row, _ dir: String, channel: Bool = false) throws -> Chat
     }
 
     let f = ISO8601DateFormatter()
+    f.timeZone = .current
+    var stamp: Date?
     var txt = "Чат: \(row.name)\nВыгружено: \(f.string(from: Date()))\n", json: [[String: Any]] = [], when = ""
     for o in all {
-        let t = o.lines.map { $0.text }.joined(separator: "\n")
-        if o.system { if t.contains(":") || t.contains("：") { when = t; if res.from.isEmpty { res.from = t }; res.to = t }; txt += "\n— \(t) —\n"; json.append(["type": "system", "text": t]); continue }
+        var own = o.lines, translation = o.translated, quote = o.notes
+        if exactAt.contains(o.y), let k = own.firstIndex(where: { $0.w == 1 && $0.conf == 1 && !$0.plain }) {
+            // после точного текста остались только строки перевода и цитаты
+            var rest = Array(own[(k + 1)...].filter { !($0.w == 1 && $0.conf == 1) })
+            own.removeAll { x in rest.contains { $0.y == x.y && $0.x == x.x && $0.text == x.text } }
+            if let e = rest.lastIndex(where: { isTranslated($0.text) }) { translation = rest[..<e].map { $0.text } + translation; rest.removeSubrange(...e) }
+            quote = rest.map { $0.text } + quote
+        }
+        let t = own.map { $0.text }.joined(separator: "\n")
+        if o.system {
+            var line = t, j: [String: Any] = ["type": "system"]
+            if let m = moment(t) {
+                line = m.text; when = m.text; stamp = m.date ?? stamp
+                if res.from.isEmpty { res.from = line }; res.to = line
+                if let d = m.date { j["time"] = f.string(from: d); if res.first == nil { res.first = d } }
+            }
+            j["text"] = line
+            txt += "\n— \(line) —\n"; json.append(j); continue
+        }
         let who = o.me ? "Я" : o.author.isEmpty ? row.name : o.author
         var j: [String: Any] = ["type": o.media.isEmpty ? "message" : "media", "me": o.me, "author": who, "text": t, "time_marker": when]
         if let a = o.avatar { j["avatar"] = a }
+        if let d = stamp { j["time"] = f.string(from: d) }
+        if !translation.isEmpty { j["translation"] = translation.joined(separator: "\n") }
+        if !quote.isEmpty { j["quote"] = quote.joined(separator: "\n") }
         let fs = o.media.compactMap { $0.file } + (docs[o.y] ?? [])
         if !t.isEmpty { res.texts += 1 }
         if exactAt.contains(o.y) { res.exact += 1; j["exact"] = true } else if noCopyAt.contains(o.y) && !t.isEmpty { res.noCopy += 1 }
@@ -1182,6 +1331,8 @@ func exportChat(_ row: Row, _ dir: String, channel: Bool = false) throws -> Chat
         if !fs.isEmpty { j["files"] = fs }
         json.append(j)
         txt += "\(who): \(t.isEmpty && fs.isEmpty ? "[не распознано, смотри pages]" : t)\(fs.isEmpty ? "" : (t.isEmpty ? "" : " ") + "[фото/видео: \(fs.joined(separator: ", "))]")\n"
+        if !translation.isEmpty { txt += "    [перевод: \(translation.joined(separator: " "))]\n" }
+        if !quote.isEmpty { txt += "    [в ответ на: \(quote.joined(separator: " "))]\n" }
         res.messages += 1
     }
     try txt.write(toFile: dir + "/chat.txt", atomically: true, encoding: .utf8)
@@ -1466,6 +1617,7 @@ func export(_ row: Row, _ key: String, _ name: String, _ screen: String, _ list:
     count += 1
     var e: [String: Any] = ["name": name, "kind": kind, "screen": screen, "size": windowSize(), "dir": (dir as NSString).lastPathComponent, "messages": ok.messages]
     e["exact"] = ok.exact; e["texts"] = ok.texts; e["no_copy"] = ok.noCopy; e["links"] = ok.links; e["from"] = ok.from; e["to"] = ok.to
+    if let d = ok.first { e["first"] = d.timeIntervalSince1970 }
     e["gaps"] = ok.gaps; e["photos"] = ok.photos; e["photos_full"] = ok.photosFull; e["phone"] = ok.phone; e["empty"] = ok.empty; e["cut"] = ok.cut; e["one_screen"] = ok.oneScreen
     progress[key] = e
     writeJSON(progress, progressPath); saveBase()
@@ -1681,13 +1833,32 @@ if opt.census { report += "Это только перепись. Для выгр
 else if stopped { report += "Остановлено по лимиту. Запусти ещё раз, продолжу со следующего чата.\n" }
 else if left.isEmpty && baseComplete && walked { report += closed.isEmpty ? "Сверка с базой: сняты все чаты.\n" : "Сверка с базой: сняты все чаты, которые открываются. Не открылись: \(closed.joined(separator: ", ")).\n" }
 else { report += left.isEmpty ? "Сверка с базой: всё найденное снято, но список чатов пройден не до конца. Запусти ещё раз.\n" : "Сверка с базой: НЕ СНЯТЫ \(left.count): " + left.compactMap { base[$0]?["name"] as? String }.joined(separator: ", ") + "\n" }
+let oldest = progress.values.compactMap { $0["first"] as? Double }.min().map { Date(timeIntervalSince1970: $0) }
+if let d = oldest {
+    let day = DateFormatter(); day.dateFormat = "dd.MM.yyyy"
+    report += "Самое старое сообщение на этом Маке: \(day.string(from: d)). Если в телефоне переписка началась раньше, перенеси её с телефона на Мак и запусти ещё раз с ключом --redo.\n"
+}
 for v in progress.values.sorted(by: { ($0["name"] as? String ?? "") < ($1["name"] as? String ?? "") }) {
     let all = v["texts"] as? Int ?? 0, exact = v["exact"] as? Int ?? 0, cards = v["no_copy"] as? Int ?? 0, shot = all - exact - cards
     report += "- \(v["name"] ?? ""): сообщений \(v["messages"] ?? 0), с \(v["from"] ?? "?") по \(v["to"] ?? "?"), текст скопирован точно \(exact), карточек и файлов \(cards), прочитано со снимка \(shot), пропусков \(v["gaps"] ?? 0)\n"
 }
 report += problems.isEmpty ? "Проблем нет.\n" : "Проблемы:\n" + problems.map { "- " + $0 }.joined(separator: "\n") + "\n"
+// проба: если на первых чатах видно, что снимается плохо, полный запуск только потратит ночь
+var failed: [String] = []
+if opt.trial {
+    let sum = { (k: String) -> Int in progress.values.reduce(0) { $0 + ($1[k] as? Int ?? 0) } }
+    let plainTexts = sum("texts") - sum("no_copy")
+    if progress.isEmpty { failed.append("ни один чат не снялся") }
+    if sum("gaps") > 0 { failed.append("в истории есть пропуски: \(sum("gaps"))") }
+    if plainTexts >= 5 && sum("exact") * 10 < plainTexts * 8 { failed.append("точно скопировано только \(sum("exact")) текстов из \(plainTexts)") }
+    if sum("empty") * 10 > sum("messages") { failed.append("не распознано сообщений: \(sum("empty")) из \(sum("messages"))") }
+    if sum("photos") >= 3 && sum("photos_full") * 2 < sum("photos") { failed.append("фото открылись не все: \(sum("photos_full")) из \(sum("photos"))") }
+    report += failed.isEmpty ? "ПРОБА ПРОШЛА\n" : "ПРОБА НЕ ПРОШЛА: " + failed.joined(separator: "; ") + "\n"
+}
 try? report.write(toFile: opt.out + "/report.txt", atomically: true, encoding: .utf8)
 var usage = rusage(); getrusage(RUSAGE_SELF, &usage)
 log("Память в пике: \(usage.ru_maxrss / 1_048_576) МБ")
 log("Итог\n" + report + "Папка: \(opt.out)")
 try? fm.removeItem(atPath: tmpDir)
+if opt.trial && !failed.isEmpty { exit(3) }
+if !opt.census && opt.only == nil && !stopped && !(left.isEmpty && baseComplete && walked) { exit(4) }

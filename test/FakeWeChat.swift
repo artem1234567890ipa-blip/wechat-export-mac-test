@@ -23,6 +23,7 @@ enum Kind: String { case text, image, video, file, link, time, system, redpacket
 
 final class Msg {
     let kind: Kind, me: Bool, who: String, text: String, seed: Int
+    var quote = "", trans = "", joined = false, when = ""
     var y: CGFloat = 0, h: CGFloat = 0
     init(_ k: Kind, me: Bool = false, who: String = "", text: String = "", seed: Int = 0) {
         kind = k; self.me = me; self.who = who; self.text = text; self.seed = seed
@@ -97,6 +98,7 @@ func makeChats() -> [Chat] {
     }
     let small = env["FAKE_SMALL"] == "1"
     var res: [Chat] = []
+    if env["FAKE_REAL"] == "1" { return realChats() }
     let defs: [(String, Int, Bool)] = env["FAKE_FOLDER"] == "1" ? [("Ivan Petrov", 12, false), ("Cargo Group", 10, true), ("王小明", 3, false), ("Olga", 6, false)] : env["FAKE_TINY"] == "1" ? [("Cargo Group", 16, true), ("王小明", 3, false)] : env["FAKE_LONG"] == "1" ? [("June Group", 260, true), ("Port Office", 8, false)] : small
         ? [("Ivan Petrov", 46, false), ("Cargo Group", 45, true), ("王小明", 3, false), ("Склад Москва", 30, false), ("Same Name", 5, false), ("Same Name", 7, false)]
         : [("Ivan Petrov", 170, false), ("Cargo Group", 90, true), ("王小明", 3, false), ("Склад Москва", 40, false),
@@ -124,6 +126,50 @@ func makeChats() -> [Chat] {
         for (i, c) in res.enumerated() where i % 4 == 1 { c.unread = i }
     }
     return res
+}
+
+/// Чаты с тем, что бывает в настоящей переписке: русский и китайский в одной строке, цитаты, переводы, «Yesterday», документы.
+func realChats() -> [Chat] {
+    let cal = Calendar.current, today = cal.startOfDay(for: Date())
+    var seed = 5000
+    func time(_ back: Int, _ h: Int, _ m: Int) -> Msg {
+        let d = cal.date(bySettingHour: h, minute: m, second: 0, of: cal.date(byAdding: .day, value: -back, to: today)!)!
+        let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "HH:mm"; let hm = f.string(from: d)
+        f.dateFormat = "EEEE"; let week = f.string(from: d)
+        let k = cal.dateComponents([.month, .day], from: d)
+        let x = Msg(.time, text: back == 0 ? hm : back == 1 ? "Yesterday " + hm : back < 7 ? week + " " + hm : String(format: "%02d/%02d ", k.month!, k.day!) + hm)
+        f.dateFormat = "yyyy-MM-dd HH:mm"; x.when = f.string(from: d); return x
+    }
+    func say(_ who: String, _ t: String, quote: String = "", trans: String = "", joined: Bool = false) -> Msg {
+        let x = Msg(.text, me: who.isEmpty, who: who, text: t); x.quote = quote; x.trans = trans; x.joined = joined; return x
+    }
+    let people = ["Юля", "海风", "NORTECH-WANG K.R", "娜塔 Natasha", "远航国际制单18600001234"]
+    var out: [Msg] = [Msg(.system, text: "Пользователь Юля пригласил(а) Вас в групповой чат с 海风、光明")]
+    let zh = ["这个里面是有电池的吧", "你好，需要尽快确认一下", "目前价格是高点", "这批货什么时候会到广州", "请发一下装箱单"], ru = ["В этом есть батарея, верно?", "Здравствуйте, нужно срочно подтвердить", "Сейчас цена выше обычной", "Когда этот груз придёт в Гуанчжоу?", "Пришлите упаковочный лист"]
+    for i in 0..<60 {
+        seed += 1
+        if i % 5 == 0 { out.append(time(i < 40 ? 33 - i / 2 : (60 - i) / 5 - 1 + (i < 50 ? 1 : 0), 1 + (i * 7) % 22, (i * 13) % 60)) }
+        let tag = String(format: "N7%03d", i), who = i % 4 == 3 ? "" : people[(i * 3 + i / 7) % people.count]
+        switch i % 12 {
+        case 0: out.append(say(who, "\(tag) \(zh[i % 5])", trans: ru[i % 5]))
+        case 1: out.append(say(who, "\(tag) Да, подтверждаю", quote: "海风：\(zh[i % 5])"))
+        case 2: out.append(say(who, "\(tag) \(zh[i % 5])\nSUN-10K-SG02LP1-EU-AM3", trans: ru[i % 5] + "\nSUN-10K-SG02LP1-EU-AM3", joined: true))
+        case 3: let x = Msg(.file, me: who.isEmpty, who: who, text: "Packing \(tag).xlsx"); x.quote = ""; out.append(x)
+        case 4: out.append(say(who, "\(tag) Добрый день) Отправка FCS-005136, 11 000 шт, адрес 广州市白云区 склад 9"))
+        case 5: out.append(say(who, "\(tag) 可以发", quote: "Юля: Когда вылет этих двух клиентов? Нужны вес и размер коробок, адрес склада и номер накладной"))
+        case 6: out.append(Msg(.image, me: who.isEmpty, who: who, seed: seed))
+        case 7: out.append(Msg(.system, text: "Пользователь \"海风\" отменил отправку сообщения"))
+        case 8: out.append(say(who, "\(tag) 1. Какая цена?\n2. 是原装的吗\n3. How long does production take?"))
+        case 9: out.append(say(who, "好的", trans: "Хорошо"))
+        case 10: out.append(say(who, "\(tag) Yes, the amount is correct. The goods are ready and currently being packed; they can be shipped at any time.", quote: "Юля: 437000-30%=305 900", trans: "Да, сумма верная. Товар готов и упаковывается, отправить можно в любой момент."))
+        default: out.append(say(who, "\(tag) https://example.com/j/8301837?pwd=Xa8hBZcm&n=\(i)"))
+        }
+    }
+    let a = Chat("Юля、海风、光明", group: true, out)
+    let b = Chat("Fei", group: false, [Msg(.system, text: "Приветствия показаны выше"), say("Fei", "N8001 Я принимаю ваш запрос о добавлении в друзья. Давайте пообщаемся!"), time(12, 16, 54), say("", "N8002 Здравствуйте) Нужны цены"), say("Fei", "N8003 电池现在没有现货了", trans: "Батарей сейчас нет в наличии"), time(1, 2, 34), say("", "N8004 收到，谢谢"), say("Fei", "N8005 好的", quote: "Me: 收到，谢谢")])
+    let c = Chat("张小军", group: false, [time(3, 9, 5), say("张小军", "N9001 请问100台的单价是多少？"), say("", "N9002 Уточню и напишу")])
+    return [a, b, c]
 }
 
 let font = NSFont.systemFont(ofSize: 14), small = NSFont.systemFont(ofSize: 11)
@@ -200,8 +246,28 @@ final class Main: NSView {
         case .card: return NSSize(width: 380, height: 160)
         default:
             let r = (m.text as NSString).boundingRect(with: NSSize(width: 330, height: 9999), options: .usesLineFragmentOrigin, attributes: attrs(font, cText))
-            return NSSize(width: ceil(r.width) + 24, height: max(38, ceil(r.height) + 20))
+            var z = NSSize(width: ceil(r.width) + 24, height: max(38, ceil(r.height) + 20))
+            if m.joined { let t = area(m.trans, font, 330); z.width = max(z.width, t.width + 24, 170); z.height += t.height + 34 }
+            return z
         }
+    }
+    func area(_ t: String, _ f: NSFont, _ w: CGFloat) -> NSSize {
+        let r = (t as NSString).boundingRect(with: NSSize(width: w, height: 9999), options: .usesLineFragmentOrigin, attributes: attrs(f, cText))
+        return NSSize(width: ceil(r.width), height: ceil(r.height))
+    }
+    /// Пузыри под сообщением: перевод и цитата.
+    func below(_ m: Msg) -> [(rect: NSRect, trans: Bool)] {
+        let b = bubbleRect(m)
+        var y = b.maxY + 6, out: [(rect: NSRect, trans: Bool)] = []
+        if !m.trans.isEmpty && !m.joined {
+            let t = area(m.trans, font, 330), w = max(t.width + 24, 170)
+            out.append((NSRect(x: m.me ? b.maxX - w : b.minX, y: y, width: w, height: t.height + 40), true)); y += t.height + 46
+        }
+        if !m.quote.isEmpty {
+            let t = area(m.quote, small, 280)
+            out.append((NSRect(x: m.me ? b.maxX - t.width - 20 : b.minX, y: y, width: t.width + 20, height: t.height + 14), false))
+        }
+        return out
     }
 
     func layoutChat(_ c: Chat) {
@@ -209,6 +275,8 @@ final class Main: NSView {
         for m in c.msgs.suffix(c.loaded) {
             m.y = y
             if m.kind == .time || m.kind == .system { m.h = 34 } else { m.h = bubble(m).height + (c.group && !m.me ? 18 : 0) + 16 }
+            if !m.trans.isEmpty && !m.joined { m.h += area(m.trans, font, 330).height + 46 }
+            if !m.quote.isEmpty { m.h += area(m.quote, small, 280).height + 20 }
             y += m.h
         }
         c.total = y
@@ -281,17 +349,17 @@ final class Main: NSView {
         return NSRect(x: pane.midX - 70, y: bubbleRect(m).minY - (cur.group && !m.me ? 18 : 0) - 32, width: 140, height: 22)
     }
     // меню сообщения: системное или своё окошко (FAKE_MENU=custom), как бывает у разных версий
-    var target: Msg?
+    var target: Msg?, part: String?
     @objc func doCopy() {
         guard let m = target, env["FAKE_NOCOPY"] != "1" else { return }
-        NSPasteboard.general.clearContents(); NSPasteboard.general.setString(m.kind == .text ? m.text : link(m), forType: .string)
+        NSPasteboard.general.clearContents(); NSPasteboard.general.setString(part ?? (m.kind == .text ? m.text : link(m)), forType: .string)
     }
     func link(_ m: Msg) -> String { "https://example.com/a/" + (m.text.split(separator: " ").first { $0.hasPrefix("N") } ?? "x") }
     @objc func doBad() { danger("menu delete/forward") }
     override func rightMouseDown(with e: NSEvent) {
         let p = convert(e.locationInWindow, from: nil)
-        guard pane.contains(p), let m = cur.msgs.suffix(cur.loaded).first(where: { $0.kind != .time && $0.kind != .system && bubbleRect($0).contains(p) }) else { return }
-        target = m
+        guard pane.contains(p), let m = cur.msgs.suffix(cur.loaded).first(where: { x in x.kind != .time && x.kind != .system && (bubbleRect(x).contains(p) || below(x).contains { $0.rect.contains(p) }) }) else { return }
+        target = m; part = below(m).first { $0.rect.contains(p) }.map { $0.trans ? m.trans : m.quote }
         let copyable = m.kind == .text, linked = m.kind == .link || m.kind == .card
         if env["FAKE_MENU"] == "custom" {
             let w = Popup(contentRect: NSRect(x: NSEvent.mouseLocation.x, y: 300, width: 120, height: 120), styleMask: [.borderless], backing: .buffered, defer: false)
@@ -362,6 +430,18 @@ final class Main: NSView {
                 NSBezierPath(roundedRect: b, xRadius: 5, yRadius: 5).fill()
                 let dk = m.me && m.kind != .file && m.kind != .link ? rgb(0x111111) : m.kind == .redpacket ? NSColor.white : cText
                 (m.text as NSString).draw(with: NSRect(x: b.minX + 12, y: b.minY + 10, width: b.width - 24, height: b.height), options: .usesLineFragmentOrigin, attributes: attrs(font, dk))
+                if m.joined {
+                    let t = area(m.trans, font, 330), own = area(m.text, font, 330)
+                    cLine.setFill(); NSRect(x: b.minX + 12, y: b.minY + own.height + 16, width: b.width - 24, height: 1).fill()
+                    (m.trans as NSString).draw(with: NSRect(x: b.minX + 12, y: b.minY + own.height + 24, width: b.width - 24, height: t.height + 4), options: .usesLineFragmentOrigin, attributes: attrs(font, dk))
+                    ("Translated by WeChat" as NSString).draw(at: NSPoint(x: b.minX + 14, y: b.maxY - 20), withAttributes: attrs(small, cGray))
+                }
+                for q in below(m) {
+                    (q.trans ? (m.me ? cMe : cOther) : rgb(dark ? 0x222222 : 0xe1e1e1)).setFill(); NSBezierPath(roundedRect: q.rect, xRadius: 4, yRadius: 4).fill()
+                    ((q.trans ? m.trans : m.quote) as NSString).draw(with: NSRect(x: q.rect.minX + (q.trans ? 12 : 10), y: q.rect.minY + (q.trans ? 9 : 7), width: q.rect.width - 18, height: q.rect.height), options: .usesLineFragmentOrigin, attributes: attrs(q.trans ? font : small, q.trans ? dk : cGray))
+                    if q.trans { ("Translated by WeChat" as NSString).draw(at: NSPoint(x: q.rect.minX + 14, y: q.rect.maxY - 21), withAttributes: attrs(small, cGray)) }
+                }
+                if m.kind == .file && env["FAKE_REAL"] == "1" { ("13.6K  微信电脑版" as NSString).draw(at: NSPoint(x: b.minX + 12, y: b.minY + 46), withAttributes: attrs(small, cGray)) }
                 if m.kind == .file { rgb(0xe15241).setFill(); NSRect(x: b.maxX - 44, y: b.minY + 14, width: 32, height: 40).fill() }
                 if m.kind == .link { ("example.com description" as NSString).draw(at: NSPoint(x: b.minX + 12, y: b.minY + 60), withAttributes: attrs(small, cGray)) }
             }
@@ -429,7 +509,7 @@ win.contentView = mainView
 win.makeKeyAndOrderFront(nil)
 if let t = env["FAKE_TRUTH"] {
     let j = (mainView.chats.filter { $0.inner.isEmpty } + mainView.chats.flatMap { $0.inner }).map { c -> [String: Any] in
-        ["name": c.name, "group": c.group, "channel": c.channel, "dead": c.dead, "messages": c.msgs.map { ["kind": $0.kind.rawValue, "me": $0.me, "who": $0.who, "text": $0.text] }]
+        ["name": c.name, "group": c.group, "channel": c.channel, "dead": c.dead, "messages": c.msgs.map { ["kind": $0.kind.rawValue, "me": $0.me, "who": $0.who, "text": $0.text, "quote": $0.quote, "trans": $0.trans, "when": $0.when] }]
     }
     try! JSONSerialization.data(withJSONObject: j, options: [.prettyPrinted]).write(to: URL(fileURLWithPath: t))
 }
