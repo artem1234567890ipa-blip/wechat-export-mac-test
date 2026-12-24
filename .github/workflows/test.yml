@@ -45,6 +45,7 @@ jobs:
             bash src/run.command
             test -f result/proba-ok; unzip -l desk/*.zip | tail -1; unzip -l desk/*.zip | grep -c chat.json
             bash src/run.command > again.txt; tail -4 again.txt
+            grep "Файлов и видео из папки WeChat: 2" result/report.txt
             if grep -q 'Чат [0-9]* из' again.txt; then echo "ПОВТОРНО СНЯЛ ГОТОВОЕ"; exit 1; fi
             exit 0
           fi

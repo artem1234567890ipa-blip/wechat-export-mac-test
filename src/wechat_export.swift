@@ -1819,7 +1819,7 @@ if !opt.census {
 
 // MARK: - Файлы и видео, которые WeChat уже скачал
 
-var fileCount = 0
+var fileCount = 0, fileOld = 0
 if opt.files && !stopped && !opt.census && opt.only == nil {
     let roots = ["/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files", "/Documents/xwechat_files"].map { NSHomeDirectory() + $0 }
     for root in roots {
@@ -1830,14 +1830,15 @@ if opt.files && !stopped && !opt.census && opt.only == nil {
                 for case let rel as String in e {
                     var isDir: ObjCBool = false
                     let from = src + "/" + rel, to = "\(opt.out)/files/\(acc)/\(kind)/\(rel)"
-                    guard fm.fileExists(atPath: from, isDirectory: &isDir), !isDir.boolValue, !fm.fileExists(atPath: to) else { continue }
+                    guard fm.fileExists(atPath: from, isDirectory: &isDir), !isDir.boolValue else { continue }
+                    if fm.fileExists(atPath: to) { fileOld += 1; continue }
                     try? fm.createDirectory(atPath: (to as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
                     do { try fm.copyItem(atPath: from, toPath: to); fileCount += 1 } catch { problems.append("файл \(rel): \(error.localizedDescription)") }
                 }
             }
         }
     }
-    if fileCount == 0 { problems.append("файлы и видео из папки WeChat: ничего не скопировано (нет доступа или другая папка)") }
+    if fileCount + fileOld == 0 { problems.append("файлы и видео из папки WeChat: ничего не скопировано (нет доступа или другая папка)") }
     log("Скопировано файлов и видео: \(fileCount)")
 }
 
@@ -1854,7 +1855,7 @@ for v in progress.values {
 }
 problems += closed.map { "\($0): не открывается как чат, посмотри вручную" }
 if !baseComplete { problems.append("перепись прошла не до конца, при следующем запуске повторю") }
-var report = "\(summary())\nСнято чатов: \(exportable().filter { progress[$0] != nil }.count) из \(exportable().count)\nСообщений: \(total)\nФайлов и видео из папки WeChat: \(fileCount)\n"
+var report = "\(summary())\nСнято чатов: \(exportable().filter { progress[$0] != nil }.count) из \(exportable().count)\nСообщений: \(total)\nФайлов и видео из папки WeChat: \(fileCount + fileOld)\n"
 if opt.census { report += "Это только перепись. Для выгрузки запусти без --census.\n" }
 else if stopped { report += "Остановлено по лимиту. Запусти ещё раз, продолжу со следующего чата.\n" }
 else if left.isEmpty && baseComplete && walked { report += closed.isEmpty ? "Сверка с базой: сняты все чаты.\n" : "Сверка с базой: сняты все чаты, которые открываются. Не открылись: \(closed.joined(separator: ", ")).\n" }
