@@ -78,11 +78,11 @@ for t in truth:
             bad.append(f"{t['name']}: время {[x for x in zip(want_t, have_t) if x[0] != x[1]][:5]} всего {len(have_t)}/{len(want_t)}")
         want_s, have_s = [m["text"] for m in t["messages"] if m["kind"] == "system"], [m["text"] for m in g["messages"] if m["type"] == "system" and not m.get("time")]
         for a, b in zip(want_s, have_s):
-            if same(a, b) < 0.85:
+            if difflib.SequenceMatcher(None, a, b).ratio() < 0.9:
                 bad.append(f"{t['name']}: системная строка «{a}» стала «{b}»")
         if len(want_s) != len(have_s):
             bad.append(f"{t['name']}: системных строк {len(have_s)}/{len(want_s)}: {have_s}")
-        if same(t["name"], g["name"]) < 0.9:
+        if difflib.SequenceMatcher(None, t["name"], g["name"]).ratio() < 0.93 or g["name"][-1] in "(（,":
             bad.append(f"имя чата «{t['name']}» стало «{g['name']}»")
     if t.get("channel"):
         if lost or dup or order != sorted(order) or g["gaps"]:

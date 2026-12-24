@@ -347,7 +347,7 @@ func shift(_ old: Rows, _ new: Rows, expect: Int) -> (d: Int, score: Double)? {
 // MARK: - Распознавание
 
 struct Line { var text: String, box: CGRect, conf: Float, words: [Word] = [] }   // box в пикселях, начало сверху слева
-struct Word { var text: String, x0: CGFloat, x1: CGFloat }
+struct Word { var text: String, x0: CGFloat, x1: CGFloat, spaced = false }   // spaced: перед словом был пробел
 
 func ocrPass(_ img: CGImage, _ langs: [String]) -> [Line] { autoreleasepool { ocrRaw(img, langs) } }
 func ocrRaw(_ img: CGImage, _ langs: [String]) -> [Line] {
@@ -365,7 +365,7 @@ func ocrRaw(_ img: CGImage, _ langs: [String]) -> [Line] {
 func split(_ c: VNRecognizedText, _ b: CGRect, _ w: CGFloat) -> [Word] {
     let t = c.string
     var out: [Word] = [], i = t.startIndex
-    func wide(_ x: Character) -> Bool { x.unicodeScalars.contains { (0x2e80...0x9fff).contains($0.value) || (0xff00...0xff60).contains($0.value) } }
+    func wide(_ x: Character) -> Bool { x.unicodeScalars.contains { (0x2e80...0x9fff).contains($0.value) } }
     // ширина знаков: иероглиф примерно вдвое шире буквы
     func units(_ r: Range<String.Index>) -> CGFloat { t[r].reduce(0) { $0 + (wide($1) ? 2 : 1) } }
     let all = max(units(t.startIndex..<t.endIndex), 1)
@@ -377,7 +377,7 @@ func split(_ c: VNRecognizedText, _ b: CGRect, _ w: CGFloat) -> [Word] {
         var x0 = b.minX + b.width * units(t.startIndex..<i) / all, x1 = b.minX + b.width * units(t.startIndex..<j) / all
         // точное место, если распознавание его отдаёт не на всю строку сразу
         if let q = try? c.boundingBox(for: i..<j)?.boundingBox, q.width > 0, q.width < b.width * 0.98 || (i == t.startIndex && j == t.endIndex) { x0 = q.minX; x1 = q.maxX }
-        out.append(Word(text: String(t[i..<j]), x0: x0 * w, x1: x1 * w))
+        out.append(Word(text: String(t[i..<j]), x0: x0 * w, x1: x1 * w, spaced: i > t.startIndex && t[t.index(before: i)] == " "))
         i = j
     }
     return out
@@ -390,7 +390,8 @@ func mixed(_ zh: Line, _ ru: Line) -> Line {
     let all = (signs + rest).sorted { $0.x0 < $1.x0 }
     var t = ""
     for (k, a) in all.enumerated() {
-        if k > 0, a.x0 - all[k - 1].x1 > zh.box.height * 0.18, !t.hasSuffix("、"), !a.text.hasPrefix("、") { t += " " }
+        if a.text.hasPrefix("、") { while let c = t.last, c == "," || c == "." || c == " " { t.removeLast() } }
+        else if k > 0, a.spaced || a.x0 - all[k - 1].x1 > zh.box.height * 0.18, !t.hasSuffix("、") { t += " " }
         t += a.text
     }
     return Line(text: t, box: zh.box.union(ru.box), conf: min(zh.conf, ru.conf), words: all)
