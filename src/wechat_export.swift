@@ -911,11 +911,20 @@ func moment(_ raw: String, _ now: Date = Date()) -> (text: String, date: Date?)?
         let back = (cal.component(.weekday, from: today) - 1 - k + 7) % 7
         return done(cal.date(byAdding: .day, value: -(back == 0 ? 7 : back), to: today))
     }
+    let months = [["jan", "янв"], ["feb", "фев"], ["mar", "мар"], ["apr", "апр"], ["may", "мая", "май"], ["jun", "июн"], ["jul", "июл"], ["aug", "авг"], ["sep", "сен"], ["oct", "окт"], ["nov", "ноя"], ["dec", "дек"]]
+    let digits = day.components(separatedBy: CharacterSet.decimalDigits.inverted).compactMap { Int($0) }
+    if let k = months.firstIndex(where: { $0.contains { word.hasPrefix($0) } }), let n = digits.first(where: { $0 <= 31 }), (1...2).contains(digits.count), word.count <= 9 {
+        let y = digits.first { $0 > 1999 } ?? cal.component(.year, from: now)
+        let d = cal.date(from: DateComponents(year: y, month: k + 1, day: n))
+        if digits.count == 1, let r = d, r > cal.date(byAdding: .day, value: 1, to: today)! { return done(cal.date(byAdding: .year, value: -1, to: r)) }
+        return done(d)
+    }
     // число и месяц, с годом или без
     guard day.range(of: "^\\d{1,4}\\s*[/年月.-]\\s*\\d{1,2}(\\s*[/月日.-]\\s*(\\d{1,2}|\\d{4})?\\s*日?)?$", options: .regularExpression) != nil else { return nil }
     let d = day.components(separatedBy: CharacterSet.decimalDigits.inverted).compactMap { Int($0) }
     let year = cal.component(.year, from: now)
     var y = year, m = d[0], n = d.count > 1 ? d[1] : 0
+    if d.count == 2 && day.contains(".") { swap(&m, &n) }
     if d.count == 3 { if d[0] > 31 { y = d[0]; m = d[1]; n = d[2] } else { y = d[2] > 99 ? d[2] : 2000 + d[2] } }
     func make(_ y: Int) -> Date? { let k = DateComponents(year: y, month: m, day: n); guard (1...12).contains(m), (1...31).contains(n), let r = cal.date(from: k), cal.component(.month, from: r) == m else { return nil }; return r }
     if d.count == 2, let r = make(y), r > cal.date(byAdding: .day, value: 1, to: today)! { return done(make(year - 1)) }
@@ -959,9 +968,9 @@ func isTranslated(_ l: String) -> Bool {
 
 // MARK: - Один чат
 
-struct Copied { var y: Int, h: Int, x: CGFloat, clip: Clip }
+struct Copied { var y: Int, h: Int, x: CGFloat, clip: Clip, tone: RGB }
 
-struct Seen { var text: String, x: CGFloat, y: Int, w: CGFloat, h: CGFloat, fy: Int, frame: Int, conf: Float, plain: Bool }
+struct Seen { var text: String, x: CGFloat, y: Int, w: CGFloat, h: CGFloat, fy: Int, frame: Int, conf: Float, plain: Bool, tone = RGB(r: 0, g: 0, b: 0) }
 struct Face { var y: Int, me: Bool, file: String }
 struct Media { var y: Int, h: Int, x: CGFloat, w: CGFloat, file: String?, kind: String }
 struct ChatResult { var messages = 0, exact = 0, texts = 0, noCopy = 0, from = "", to = "", phone = false, cut = false, oneScreen = false, links = 0, empty = 0, first: Date?, gaps = 0, photos = 0, photosFull = 0, frames = 0 }
@@ -1087,7 +1096,7 @@ func exportChat(_ row: Row, _ dir: String, channel: Bool = false) throws -> Chat
                tried.suffix(80).filter({ abs($0.0 - y) < Int(14 * s) && abs($0.1 - r.minX) < 14 * s }).count < 2 {
                 let missed = copyMisses
                 let at = CGPoint(x: r.midX, y: r.minY + min(r.height / 2, 60 * s))
-                if let c = copyMessage(at) { copied.append(Copied(y: y, h: Int(r.height), x: r.minX, clip: c)) }
+                if let c = copyMessage(at) { copied.append(Copied(y: y, h: Int(r.height), x: r.minX, clip: c, tone: i.at(Int(r.minX + 6 * s), Int(r.minY + min(r.height / 2, 14 * s))))) }
                 for _ in 0..<(copyMisses > missed ? 1 : 2) { tried.append((y, r.minX)) }
                 if channel { copyMisses = missed }
                 if copyHits == 0 && copyMisses >= 6 && !(opt.mode == "auto" && drv.background) { exactOff = true; log("Меню «Копировать» не срабатывает, беру текст распознаванием") }
@@ -1123,7 +1132,7 @@ func exportChat(_ row: Row, _ dir: String, channel: Bool = false) throws -> Chat
                 let x = l.box.minX + ox, y0 = l.box.minY, y1 = l.box.maxY
                 if y0 <= edge || y1 >= deep - edge || y1 >= lowest { continue }
                 let plain = !i.at(Int(p.minX + x - 4 * s), Int(p.minY + l.box.midY)).far(bg, 6)
-                found.append(Seen(text: l.text, x: x, y: t + Int(y0), w: l.box.width, h: l.box.height, fy: Int(y0), frame: fr, conf: l.conf, plain: plain))
+                found.append(Seen(text: l.text, x: x, y: t + Int(y0), w: l.box.width, h: l.box.height, fy: Int(y0), frame: fr, conf: l.conf, plain: plain, tone: i.at(Int(p.minX + x - 4 * s), Int(p.minY + l.box.midY))))
             }
             lock.lock(); texts += found; lock.unlock()
             slots.signal(); group.leave()
@@ -1205,7 +1214,7 @@ func exportChat(_ row: Row, _ dir: String, channel: Bool = false) throws -> Chat
     faces.sort { $0.y < $1.y }
 
     // сообщения
-    struct Out { var y: Int, author: String, me: Bool, avatar: String?, lines: [Seen], media: [Media], system: Bool, notes: [String] = [], translated: [String] = [] }
+    struct Out { var y: Int, author: String, me: Bool, avatar: String?, lines: [Seen], media: [Media], system: Bool, notes: [String] = [], translated: [String] = [], tone: RGB? = nil }
     var outs = faces.map { Out(y: $0.y, author: $0.me ? "Я" : "", me: $0.me, avatar: $0.file, lines: [], media: [], system: false) }
     var sys: [Out] = []
     func owner(_ y: Int) -> Int? {
@@ -1240,6 +1249,17 @@ func exportChat(_ row: Row, _ dir: String, channel: Bool = false) throws -> Chat
             let above = outs[k].lines.contains { $0.y + Int($0.h / 2) < c.y && !$0.plain }
             if exactAt.contains(outs[k].y) || above {
                 let translated = inside.contains { isTranslated(outs[k].lines[$0].text) }
+                if !translated, !inside.isEmpty, let own = outs[k].tone ?? outs[k].lines.first?.tone, !own.far(c.tone, 6) {
+                    // подложка та же, что у сообщения выше: это отдельное сообщение, у которого не нашлась аватарка
+                    let below = outs[k].lines.filter { $0.y >= c.y - Int(4 * s) }
+                    outs[k].lines.removeAll { $0.y >= c.y - Int(4 * s) }
+                    var o = Out(y: c.y, author: outs[k].author, me: outs[k].me, avatar: outs[k].avatar, lines: below.filter { $0.y >= c.y + c.h && !covered($0.text, t) }, media: outs[k].media.filter { $0.y > c.y }, system: false)
+                    outs[k].media.removeAll { $0.y > c.y }
+                    o.lines.insert(Seen(text: t, x: c.x, y: c.y, w: 1, h: 1, fy: 0, frame: 0, conf: 1, plain: false, tone: c.tone), at: 0)
+                    o.tone = c.tone
+                    outs.insert(o, at: k + 1); exactAt.insert(c.y); taken[c.y, default: []].append((c.y, c.y + c.h))
+                    continue
+                }
                 if !inside.isEmpty, own >= inside.count - (translated ? 1 : 0) {
                     for j in inside.reversed() { outs[k].lines.remove(at: j) }
                     if translated { outs[k].translated.append(t) } else { outs[k].notes.append(t) }
@@ -1250,7 +1270,7 @@ func exportChat(_ row: Row, _ dir: String, channel: Bool = false) throws -> Chat
             let tail = outs[k].lines.indices.filter { !inside.contains($0) && outs[k].lines[$0].y >= c.y + c.h && covered(outs[k].lines[$0].text, t) }
             for j in (inside.prefix(own) + tail).sorted(by: >) { outs[k].lines.remove(at: j) }
             outs[k].lines.insert(Seen(text: t, x: c.x, y: c.y, w: 1, h: 1, fy: 0, frame: 0, conf: 1, plain: false), at: inside.first.map { min($0, outs[k].lines.count) } ?? outs[k].lines.count)
-            exactAt.insert(outs[k].y)
+            exactAt.insert(outs[k].y); outs[k].tone = c.tone
         case .absent: noCopyAt.insert(outs[k].y)
         case .link(let u):
             noCopyAt.insert(outs[k].y); res.links += 1
@@ -1278,7 +1298,7 @@ func exportChat(_ row: Row, _ dir: String, channel: Bool = false) throws -> Chat
     for k in outs.indices where !outs[k].me && isGroup {
         let v = votes[outs[k].avatar ?? ""] ?? [:]
         guard let top = v.max(by: { ($0.value, $0.key) < ($1.value, $1.key) })?.key else { outs[k].author = "?"; continue }
-        if outs[k].author.isEmpty { let near = v.filter { distance($0.key, top) <= 2 }.reduce(0) { $0 + $1.value }; outs[k].author = near * 10 >= v.values.reduce(0, +) * 9 ? top : "?" } else if distance(outs[k].author, top) <= 2 || (v[outs[k].author, default: 0] * 3 <= v[top]! && unlike(outs[k].author, top) <= 0.6) { outs[k].author = top }
+        if outs[k].author.isEmpty { let near = v.filter { distance($0.key, top) <= 2 }.reduce(0) { $0 + $1.value }; outs[k].author = near * 10 >= v.values.reduce(0, +) * 9 ? top : "?" } else if distance(outs[k].author, top) <= 2 || (v[outs[k].author, default: 0] * (top.count > 8 ? 3 : 8) <= v[top]! && unlike(outs[k].author, top) <= 0.6) { outs[k].author = top }
     }
     sys.removeAll { $0.system && moreWords.contains(squash($0.lines.map { $0.text }.joined())) }
     var all = (outs + sys).sorted { $0.y < $1.y }
@@ -1299,22 +1319,25 @@ func exportChat(_ row: Row, _ dir: String, channel: Bool = false) throws -> Chat
     var stamp: Date?
     var txt = "Чат: \(row.name)\nВыгружено: \(f.string(from: Date()))\n", json: [[String: Any]] = [], when = ""
     for o in all {
-        var own = o.lines, translation = o.translated, quote = o.notes
+        var own = o.lines, translation = o.translated, quote = o.notes, extra: [String] = []
         if exactAt.contains(o.y), let k = own.firstIndex(where: { $0.w == 1 && $0.conf == 1 && !$0.plain }) {
             // после точного текста остались только строки перевода и цитаты
             var rest = Array(own[(k + 1)...].filter { !($0.w == 1 && $0.conf == 1) })
             own.removeAll { x in rest.contains { $0.y == x.y && $0.x == x.x && $0.text == x.text } }
             if let e = rest.lastIndex(where: { isTranslated($0.text) }) { translation = rest[..<e].map { $0.text } + translation; rest.removeSubrange(...e) }
+            // строки на подложке самого сообщения — его же плохо прочитанный хвост, а не цитата
+            if let tone = o.tone { extra = rest.filter { !$0.tone.far(tone, 6) }.map { $0.text }; rest.removeAll { !$0.tone.far(tone, 6) } }
             quote = rest.map { $0.text } + quote
         }
         let t = own.map { $0.text }.joined(separator: "\n")
         if o.system {
             var line = t, j: [String: Any] = ["type": "system"]
             if let m = moment(t) {
-                line = m.text; when = m.text; stamp = m.date ?? stamp
+                line = m.text; when = m.text; stamp = m.date
                 if res.from.isEmpty { res.from = line }; res.to = line
                 if let d = m.date { j["time"] = f.string(from: d); if res.first == nil { res.first = d } }
             }
+            else if t.count < 30, t.range(of: "\\d[:：]\\d{2}$", options: .regularExpression) != nil { when = t; stamp = nil }
             j["text"] = line
             txt += "\n— \(line) —\n"; json.append(j); continue
         }
@@ -1324,6 +1347,7 @@ func exportChat(_ row: Row, _ dir: String, channel: Bool = false) throws -> Chat
         if let d = stamp { j["time"] = f.string(from: d) }
         if !translation.isEmpty { j["translation"] = translation.joined(separator: "\n") }
         if !quote.isEmpty { j["quote"] = quote.joined(separator: "\n") }
+        if !extra.isEmpty { j["extra"] = extra.joined(separator: "\n") }
         let fs = o.media.compactMap { $0.file } + (docs[o.y] ?? [])
         if !t.isEmpty { res.texts += 1 }
         if exactAt.contains(o.y) { res.exact += 1; j["exact"] = true } else if noCopyAt.contains(o.y) && !t.isEmpty { res.noCopy += 1 }
@@ -1332,6 +1356,7 @@ func exportChat(_ row: Row, _ dir: String, channel: Bool = false) throws -> Chat
         json.append(j)
         txt += "\(who): \(t.isEmpty && fs.isEmpty ? "[не распознано, смотри pages]" : t)\(fs.isEmpty ? "" : (t.isEmpty ? "" : " ") + "[фото/видео: \(fs.joined(separator: ", "))]")\n"
         if !translation.isEmpty { txt += "    [перевод: \(translation.joined(separator: " "))]\n" }
+        if !extra.isEmpty { txt += "    [ещё на снимке: \(extra.joined(separator: " "))]\n" }
         if !quote.isEmpty { txt += "    [в ответ на: \(quote.joined(separator: " "))]\n" }
         res.messages += 1
     }
@@ -1579,7 +1604,7 @@ func nextTwin(_ rows: [Row]) -> (row: Row, group: Int)? {
 func export(_ row: Row, _ key: String, _ name: String, _ screen: String, _ list: Img) throws {
     var kind = base[key]?["kind"] as? String ?? "личный", hasInput = base[key]?["input"] as? Bool ?? true
     let chat = Row(name: name, avatar: row.avatar, center: row.center, key: key)
-    let safe = name.replacingOccurrences(of: "[/:\\\\*?\"<>|\\s]+", with: "_", options: .regularExpression)
+    let safe = name.replacingOccurrences(of: "[/:\\\\*?\"<>|\\s]+", with: "_", options: .regularExpression).replacingOccurrences(of: "-old-", with: "_old_").replacingOccurrences(of: ".part", with: "_part")
     let dir = opt.out + "/chats/" + safe.prefix(50) + "_" + short(key), part = dir + ".part"
     try? fm.removeItem(atPath: part)
     try fm.createDirectory(atPath: part, withIntermediateDirectories: true)
@@ -1846,13 +1871,17 @@ report += problems.isEmpty ? "Проблем нет.\n" : "Проблемы:\n" 
 // проба: если на первых чатах видно, что снимается плохо, полный запуск только потратит ночь
 var failed: [String] = []
 if opt.trial {
-    let sum = { (k: String) -> Int in progress.values.reduce(0) { $0 + ($1[k] as? Int ?? 0) } }
+    // в каналах нет «Копировать», по ним о качестве судить нельзя
+    let usual = progress.values.filter { ["личный", "группа"].contains($0["kind"] as? String ?? "") }
+    let sum = { (k: String) -> Int in usual.reduce(0) { $0 + ($1[k] as? Int ?? 0) } }
     let plainTexts = sum("texts") - sum("no_copy")
     if progress.isEmpty { failed.append("ни один чат не снялся") }
     if sum("gaps") > 0 { failed.append("в истории есть пропуски: \(sum("gaps"))") }
     if plainTexts >= 5 && sum("exact") * 10 < plainTexts * 8 { failed.append("точно скопировано только \(sum("exact")) текстов из \(plainTexts)") }
     if sum("empty") * 10 > sum("messages") { failed.append("не распознано сообщений: \(sum("empty")) из \(sum("messages"))") }
     if sum("photos") >= 3 && sum("photos_full") * 2 < sum("photos") { failed.append("фото открылись не все: \(sum("photos_full")) из \(sum("photos"))") }
+    // непригодные чаты нельзя считать снятыми: после исправления они снимутся заново, старые папки останутся рядом
+    if !failed.isEmpty { progress = [:]; writeJSON(progress, progressPath); saveBase() }
     report += failed.isEmpty ? "ПРОБА ПРОШЛА\n" : "ПРОБА НЕ ПРОШЛА: " + failed.joined(separator: "; ") + "\n"
 }
 try? report.write(toFile: opt.out + "/report.txt", atomically: true, encoding: .utf8)
@@ -1861,4 +1890,5 @@ log("Память в пике: \(usage.ru_maxrss / 1_048_576) МБ")
 log("Итог\n" + report + "Папка: \(opt.out)")
 try? fm.removeItem(atPath: tmpDir)
 if opt.trial && !failed.isEmpty { exit(3) }
-if !opt.census && opt.only == nil && !stopped && !(left.isEmpty && baseComplete && walked) { exit(4) }
+if !opt.census && !opt.trial && opt.only == nil && !stopped && !(left.isEmpty && baseComplete && walked) { exit(4) }
+if !opt.census && !opt.trial && opt.only == nil && !problems.isEmpty { exit(5) }

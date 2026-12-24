@@ -39,13 +39,24 @@ jobs:
           sleep 3
           if [ "${{ matrix.cover }}" = 1 ]; then open -a TextEdit; sleep 3; fi
           screencapture -x screen.png
+          if [ "${{ matrix.wizard }}" = 1 ]; then
+            # одна команда для человека: проверка, проба, полная выгрузка, архив; второй запуск ничего не переснимает
+            export WECHAT_OUT=$PWD/result WECHAT_DESK=$PWD/desk; mkdir -p desk
+            bash src/run.command
+            test -f result/proba-ok; unzip -l desk/*.zip | tail -1; unzip -l desk/*.zip | grep -c chat.json
+            bash src/run.command > again.txt; tail -4 again.txt
+            if grep -q 'Чат [0-9]* из' again.txt; then echo "ПОВТОРНО СНЯЛ ГОТОВОЕ"; exit 1; fi
+            exit 0
+          fi
           if [ -n "${{ matrix.first }}" ]; then ./wechat_export --out $PWD/result ${{ matrix.args }} ${{ matrix.first }}; fi
           if [ "${{ matrix.kill }}" = 1 ]; then
             ./wechat_export --out $PWD/result ${{ matrix.args }} & K=$!
             for _ in $(seq 400); do grep -q folder fake.log && break; sleep 1; done
             sleep 6; kill -9 $K; wait $K || true; echo "ОБРЫВ внутри папки"; cat result/folder.json
           fi
-          ./wechat_export --out $PWD/result ${{ matrix.args }}
+          code=0; ./wechat_export --out $PWD/result ${{ matrix.args }} || code=$?
+          # 5 значит «всё снято, есть замечания»
+          [ $code = 0 ] || [ $code = 5 ]
           case "${{ matrix.args }}" in *--no-files*) ;; *) find result/files -type f; test "$(find result/files -type f | wc -l)" -eq 2;; esac
       - name: check
         if: always()
