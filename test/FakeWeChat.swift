@@ -144,31 +144,31 @@ func realChats() -> [Chat] {
     func say(_ who: String, _ t: String, quote: String = "", trans: String = "", joined: Bool = false) -> Msg {
         let x = Msg(.text, me: who.isEmpty, who: who, text: t); x.quote = quote; x.trans = trans; x.joined = joined; return x
     }
-    let people = ["Юля", "海风", "NORTECH-WANG K.R", "娜塔 Natasha", "远航国际制单18600001234"]
+    let people = ["Юля", "海风", "BLUEFOX-LIN P.T", "小兔 Marina", "星星花店2024春天"]
     var out: [Msg] = [Msg(.system, text: "Пользователь Юля пригласил(а) Вас в групповой чат с 海风、光明")]
-    let zh = ["这个里面是有电池的吧", "你好，需要尽快确认一下", "目前价格是高点", "这批货什么时候会到广州", "请发一下装箱单"], ru = ["В этом есть батарея, верно?", "Здравствуйте, нужно срочно подтвердить", "Сейчас цена выше обычной", "Когда этот груз придёт в Гуанчжоу?", "Пришлите упаковочный лист"]
+    let zh = ["今天的苹果很新鲜", "明天下雨记得带伞", "花园里有三只小猫", "周末我们去看电影吧", "蛋糕需要两个鸡蛋"], ru = ["Сегодня яблоки очень свежие", "Завтра дождь, не забудь зонт", "В саду живут три котёнка", "Пойдём в выходные в кино", "Для торта нужны два яйца"]
     for i in 0..<60 {
         seed += 1
         if i % 5 == 0 { out.append(time(i < 40 ? 33 - i / 2 : (60 - i) / 5 - 1 + (i < 50 ? 1 : 0), 1 + (i * 7) % 22, (i * 13) % 60)) }
         let tag = String(format: "N7%03d", i), who = i % 4 == 3 ? "" : people[(i * 3 + i / 7) % people.count]
         switch i % 12 {
         case 0: out.append(say(who, "\(tag) \(zh[i % 5])", trans: ru[i % 5]))
-        case 1: out.append(say(who, "\(tag) Да, подтверждаю", quote: "海风：\(zh[i % 5])"))
-        case 2: out.append(say(who, "\(tag) \(zh[i % 5])\nSUN-10K-SG02LP1-EU-AM3", trans: ru[i % 5] + "\nSUN-10K-SG02LP1-EU-AM3", joined: true))
+        case 1: out.append(say(who, "\(tag) Да, зонт уже взяли", quote: "海风：\(zh[i % 5])"))
+        case 2: out.append(say(who, "\(tag) \(zh[i % 5])\nROSE-10K-AB02CD1-EU-ZZ3", trans: ru[i % 5] + "\nROSE-10K-AB02CD1-EU-ZZ3", joined: true))
         case 3: let x = Msg(.file, me: who.isEmpty, who: who, text: "Packing \(tag).xlsx"); x.quote = ""; out.append(x)
-        case 4: out.append(say(who, "\(tag) Добрый день) Отправка FCS-005136, 11 000 шт, адрес 广州市白云区 склад 9"))
-        case 5: out.append(say(who, "\(tag) 可以发", quote: "Юля: Когда вылет этих двух клиентов? Нужны вес и размер коробок, адрес склада и номер накладной"))
+        case 4: out.append(say(who, "\(tag) Добрый вечер) Букет QRX-777123, 25 роз, улица 春天花园路 дом 9"))
+        case 5: out.append(say(who, "\(tag) 没问题", quote: "Юля: Во сколько завтра собираемся? Нужны плед и термос, список гостей и хорошая музыка на вечер"))
         case 6: out.append(Msg(.image, me: who.isEmpty, who: who, seed: seed))
         case 7: out.append(Msg(.system, text: "Пользователь \"海风\" отменил отправку сообщения"))
-        case 8: out.append(say(who, "\(tag) 1. Какая цена?\n2. 是原装的吗\n3. How long does production take?"))
-        case 9: out.append(say(who, "好的", trans: "Хорошо"))
-        case 10: out.append(say(who, "\(tag) Yes, the amount is correct. The goods are ready and currently being packed; they can be shipped at any time.", quote: "Юля: 437000-30%=305 900", trans: "Да, сумма верная. Товар готов и упаковывается, отправить можно в любой момент."))
-        default: out.append(say(who, "\(tag) https://example.com/j/8301837?pwd=Xa8hBZcm&n=\(i)"))
+        case 8: out.append(say(who, "\(tag) 1. Какой пирог печём?\n2. 苹果够不够\n3. How many guests will come?"))
+        case 9: out.append(say(who, "可以", trans: "Можно"))
+        case 10: out.append(say(who, "\(tag) The kittens are asleep in the garden, please close the door quietly and leave some milk near the window.", quote: "Юля: 120+35%=162", trans: "Котята спят в саду, тихо закрой дверь и оставь немного молока у окна."))
+        default: out.append(say(who, "\(tag) https://example.com/j/5550001?key=Qw3rTyUi&n=\(i)"))
         }
     }
     let a = Chat("Юля、海风、光明", group: true, out)
-    let b = Chat("Fei", group: false, [Msg(.system, text: "Приветствия показаны выше"), say("Fei", "N8001 Я принимаю ваш запрос о добавлении в друзья. Давайте пообщаемся!"), time(12, 16, 54), say("", "N8002 Здравствуйте) Нужны цены"), say("Fei", "N8003 电池现在没有现货了", trans: "Батарей сейчас нет в наличии"), time(1, 2, 34), say("", "N8004 收到，谢谢"), say("Fei", "N8005 好的", quote: "Me: 收到，谢谢")])
-    let c = Chat("张小军", group: false, [time(3, 9, 5), say("张小军", "N9001 请问100台的单价是多少？"), say("", "N9002 Уточню и напишу")])
+    let b = Chat("Fei", group: false, [Msg(.system, text: "Приветствия показаны выше"), say("Fei", "N8001 Я принимаю ваш запрос о добавлении в друзья. Давайте пообщаемся!"), time(12, 16, 54), say("", "N8002 Привет) Как прошёл концерт"), say("Fei", "N8003 音乐会非常精彩", trans: "Концерт был замечательный"), time(1, 2, 34), say("", "N8004 下次一起去"), say("Fei", "N8005 可以", quote: "Me: 下次一起去")])
+    let c = Chat("张小军", group: false, [time(3, 9, 5), say("张小军", "N9001 你会做苹果派吗？"), say("", "N9002 Попробую испечь")])
     return [a, b, c]
 }
 
