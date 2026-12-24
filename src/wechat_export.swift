@@ -1892,4 +1892,4 @@ log("Итог\n" + report + "Папка: \(opt.out)")
 try? fm.removeItem(atPath: tmpDir)
 if opt.trial && !failed.isEmpty { exit(3) }
 if !opt.census && !opt.trial && opt.only == nil && !stopped && !(left.isEmpty && baseComplete && walked) { exit(4) }
-if !opt.census && !opt.trial && opt.only == nil && !problems.isEmpty { exit(5) }
+if !opt.census && !opt.trial && opt.only == nil && !stopped && !problems.isEmpty { exit(5) }
