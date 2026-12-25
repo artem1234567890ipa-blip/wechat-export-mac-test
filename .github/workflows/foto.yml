@@ -1,0 +1,17 @@
+name: foto
+on:
+  push: {paths: [test/foto/**, .github/workflows/foto.yml]}
+jobs:
+  mac:
+    strategy:
+      fail-fast: false
+      matrix: {os: [macos-14, macos-15, macos-26]}
+    name: foto-${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash test/foto/run.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: "foto-${{ matrix.os }}", path: test/foto/work/wechat-foto.zip}
