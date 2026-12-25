@@ -76,7 +76,7 @@ function run(argv) {
     if (sh('test -d ' + q(src) + ' && echo 1 || true')) { console.log('Это папка, пропускаю'); sound('Basso', 1); return; }
     // WeChat может ещё дописывать файл: ждём, пока размер перестанет меняться
     let size = '', now = sh('stat -f %z ' + q(src));
-    for (let i = 0; i < 100 && (now !== size || now === '0'); i++) {
+    for (let i = 0; now === '0' ? i < 10 : i < 100 && now !== size; i++) {
       delay(0.2);
       size = now;
       now = sh('stat -f %z ' + q(src));

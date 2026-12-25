@@ -30,7 +30,7 @@ put file "$W/a.txt"
 put file "$W/b/a.txt"
 put file "$W/видео 1.mp4"
 put file "$W/x.dat"
-put file "$W/empty.pdf"; sleep 1
+put file "$W/empty.pdf"; sleep 3
 put file "$W/b"
 put png "$W/p3.png"
 put tiff "$W/p4.png"
@@ -71,7 +71,7 @@ start "Второй чат" four golos
 put text "Привет, it's 语音 100% \\n"
 put text "второе"
 stop four
-ok "голосовые текстом" '[ "$(cat "$R/Второй чат/golosovye.txt")" = "$(printf "%s\n\n%s" "Привет, it'"'"'s 语音 100% \\\\n" "второе")" ]'
+ok "голосовые текстом" '[ "$(cat "$R/Второй чат/golosovye.txt")" = "$(printf "%s\n\n%s" "Привет, it'"'"'s 语音 100% \\n" "второе")" ]'
 
 # команда из шага 4 на поддельной папке WeChat
 M=~/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/wxid_fake/msg; mkdir -p $M/video/2026-12 $M/file/2026-12
