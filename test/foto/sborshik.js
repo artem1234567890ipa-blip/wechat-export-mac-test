@@ -15,7 +15,9 @@ function run(argv) {
   const list = dir + '/spisok.tsv';
   const stop = root + '/STOP';
   const tmp = $.NSTemporaryDirectory().js + 'wechat-foto-tmp';
-  sh('mkdir -p ' + q(dir));
+  const files = dir + '/fayly';
+  const voice = argv[1] === 'golos';
+  sh('mkdir -p ' + q(files));
 
   // Останавливает только STOP, созданный или обновлённый после запуска
   const started = Date.now() / 1000;
@@ -50,25 +52,53 @@ function run(argv) {
     return null;
   }
 
+  function saveVoice() {
+    const s = pb.stringForType($('public.utf8-plain-text'));
+    if (s.isNil() || !s.js.trim()) { console.log('В буфере нет текста'); sound('Basso', 1); return; }
+    sh('printf "%s\\n\\n" ' + q(s.js.trim()) + ' >> ' + q(dir + '/golosovye.txt'));
+    console.log('Текст голосового записан');
+    sound('Tink', 1);
+  }
+
+  // Видео и документы сохраняются под своим именем, у тёзок появляется номер
+  function fileName(src) {
+    const base = src.split('/').pop(), dot = base.lastIndexOf('.');
+    const stem = dot > 0 ? base.slice(0, dot) : base, tail = dot > 0 ? base.slice(dot) : '';
+    let name = base;
+    for (let i = 2; exists(files + '/' + name); i++) name = stem + ' (' + i + ')' + tail;
+    return name;
+  }
+
   function save() {
+    if (voice) return saveVoice();
     const src = source();
-    if (!src) { console.log('В буфере не картинка, пропускаю'); sound('Basso', 1); return; }
+    if (!src) { console.log('В буфере нет ни фото, ни файла'); sound('Basso', 1); return; }
+    if (sh('test -d ' + q(src) + ' && echo 1 || true')) { console.log('Это папка, пропускаю'); sound('Basso', 1); return; }
     // WeChat может ещё дописывать файл: ждём, пока размер перестанет меняться
     let size = '', now = sh('stat -f %z ' + q(src));
-    for (let i = 0; i < 20 && (now !== size || now === '0'); i++) {
+    for (let i = 0; i < 100 && (now !== size || now === '0'); i++) {
       delay(0.2);
       size = now;
       now = sh('stat -f %z ' + q(src));
     }
+    if (now === '0' || now !== size) { console.log('Файл пустой или ещё скачивается, скопируй его позже'); sound('Basso', 1); return; }
     const mime = sh('file -b --mime-type ' + q(src));
     const ext = exts[mime];
-    if (!ext) { console.log('Не картинка: ' + mime); sound('Basso', 1); return; }
+    if (!ext && /\.dat$/i.test(src)) { console.log('Служебный файл WeChat, не фото: ' + src); sound('Basso', 1); return; }
     const md5 = sh('md5 -q ' + q(src));
     const time = sh('date "+%d.%m.%Y %H:%M:%S"');
     if (Number(sh('grep -c ' + md5 + ' ' + q(list) + ' || true')) > 0) {
       note(['-', '-', now, md5, time, 'повтор']);
       console.log('Повтор, уже сохранено');
       sound('Basso', 2);
+      return;
+    }
+    if (!ext) {
+      const name = fileName(src);
+      sh('cp -n ' + q(src) + ' ' + q(files + '/' + name));
+      note(['fayly/' + name, '-', now, md5, time, 'сохранено']);
+      console.log('Файл: ' + name);
+      sound('Tink', 1);
       return;
     }
     const name = pad(n + 1) + '.' + ext;
